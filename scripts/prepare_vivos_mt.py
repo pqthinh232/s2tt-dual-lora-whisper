@@ -32,7 +32,10 @@ import soundfile as sf
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-VIVOS_ZENODO_URL = "https://zenodo.org/records/1216117/files/vivos.tar.gz?download=1"
+VIVOS_ZENODO_URLS = [
+    "https://zenodo.org/records/7068130/files/vivos.tar.gz?download=1",
+    "https://zenodo.org/record/7068130/files/vivos.tar.gz?download=1",
+]
 DEFAULT_MODEL_ID = "tencent/Hy-MT3-7B"
 
 
@@ -147,26 +150,45 @@ def ensure_vivos_extracted(data_dir: Path) -> Path:
     archive_path = data_dir / "vivos.tar.gz"
     if not archive_path.exists():
         tmp_archive = data_dir / "vivos.tar.gz.tmp"
-        print(f"[DATA] Downloading VIVOS from Zenodo: {VIVOS_ZENODO_URL}", flush=True)
-        start = time.time()
-
-        def _reporthook(block_num: int, block_size: int, total_size: int) -> None:
-            downloaded = block_num * block_size
-            if total_size > 0 and block_num % 2048 == 0:
-                pct = min(100.0, downloaded * 100.0 / total_size)
-                mb = downloaded / (1024 * 1024)
-                total_mb = total_size / (1024 * 1024)
+        last_err: Exception | None = None
+        for url in VIVOS_ZENODO_URLS:
+            try:
+                print(f"[DATA] Downloading VIVOS from Zenodo: {url}", flush=True)
+                start = time.time()
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=120) as resp, tmp_archive.open("wb") as out_f:
+                    total_size = int(resp.headers.get("Content-Length", "0") or 0)
+                    downloaded = 0
+                    chunk_size = 1024 * 1024
+                    chunk_idx = 0
+                    while True:
+                        chunk = resp.read(chunk_size)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+                        downloaded += len(chunk)
+                        chunk_idx += 1
+                        if total_size > 0 and chunk_idx % 50 == 0:
+                            pct = min(100.0, downloaded * 100.0 / total_size)
+                            print(
+                                f"[DATA] Download progress: {pct:5.1f}% "
+                                f"({downloaded / (1024 * 1024):.1f}/{total_size / (1024 * 1024):.1f} MB)",
+                                flush=True,
+                            )
+                tmp_archive.replace(archive_path)
                 print(
-                    f"[DATA] Download progress: {pct:5.1f}% ({mb:.1f}/{total_mb:.1f} MB)",
+                    f"[DATA] Download complete in {time.time() - start:.1f}s -> {archive_path}",
                     flush=True,
                 )
-
-        urllib.request.urlretrieve(VIVOS_ZENODO_URL, tmp_archive, reporthook=_reporthook)
-        tmp_archive.replace(archive_path)
-        print(
-            f"[DATA] Download complete in {time.time() - start:.1f}s -> {archive_path}",
-            flush=True,
-        )
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+                print(f"[WARN] Failed downloading from {url}: {exc}", flush=True)
+                if tmp_archive.exists():
+                    tmp_archive.unlink()
+        if last_err is not None:
+            raise last_err
 
     print(f"[DATA] Extracting {archive_path} ...", flush=True)
     with tarfile.open(archive_path, "r:gz") as tar:
@@ -559,7 +581,7 @@ def main() -> None:
 
     metadata = {
         "dataset": "VIVOS-ViEn-MT",
-        "source_url": VIVOS_ZENODO_URL,
+        "source_url": VIVOS_ZENODO_URLS[0],
         "mt_model": args.model_id,
         "quantization": args.quantization,
         "num_beams": 1 if args.do_sample else args.num_beams,

@@ -56,26 +56,32 @@ def parse_args() -> argparse.Namespace:
         "--model_id",
         type=str,
         default=DEFAULT_MODEL_ID,
-        help="HuggingFace MT model ID (default: tencent/Hy-MT3-7B).",
+        help="HuggingFace MT model ID (e.g. tencent/Hy-MT3-7B or flagship tencent/Hy-MT3-30B-A3B).",
     )
     parser.add_argument(
         "--batch_size",
         type=int,
-        default=16,
-        help="Batch size for MT generation (default: 16).",
+        default=32,
+        help="Batch size for MT generation (default: 32; 96GB GPU supports 32-64 even with beam search).",
+    )
+    parser.add_argument(
+        "--num_beams",
+        type=int,
+        default=4,
+        help="Beam search width for higher-quality translation when --do_sample is off (default: 4).",
     )
     parser.add_argument(
         "--max_new_tokens",
         type=int,
-        default=192,
-        help="Max new tokens per translated utterance (VIVOS utterances are short sentences).",
+        default=256,
+        help="Max new tokens per translated utterance (default: 256).",
     )
     parser.add_argument(
         "--quantization",
         type=str,
         choices=["auto", "none", "4bit", "8bit"],
-        default="auto",
-        help="Quantization mode: auto uses bf16/fp16 if VRAM >= 20GB else 4bit.",
+        default="none",
+        help="Quantization mode (default: none = full native BF16 for maximum translation quality).",
     )
     parser.add_argument(
         "--val_speakers",
@@ -281,6 +287,9 @@ def resolve_quantization(quant_arg: str) -> str:
 
 
 def load_mt_model(model_id: str, quantization: str):
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
     compute_dtype = (
         torch.bfloat16
         if torch.cuda.is_available() and torch.cuda.is_bf16_supported()
@@ -312,9 +321,14 @@ def load_mt_model(model_id: str, quantization: str):
 
         load_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
     else:
-        load_kwargs["torch_dtype"] = compute_dtype
+        load_kwargs["dtype"] = compute_dtype
 
-    model = AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
+    try:
+        model = AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
+    except TypeError:
+        if "dtype" in load_kwargs:
+            load_kwargs["torch_dtype"] = load_kwargs.pop("dtype")
+        model = AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
     model.eval()
     return tokenizer, model
 
@@ -434,6 +448,14 @@ def main() -> None:
             )
         else:
             gen_kwargs["do_sample"] = False
+            if args.num_beams > 1:
+                gen_kwargs.update(
+                    {
+                        "num_beams": args.num_beams,
+                        "early_stopping": True,
+                        "length_penalty": 1.0,
+                    }
+                )
 
         t0 = time.time()
         newly_done = 0
@@ -540,6 +562,7 @@ def main() -> None:
         "source_url": VIVOS_ZENODO_URL,
         "mt_model": args.model_id,
         "quantization": args.quantization,
+        "num_beams": 1 if args.do_sample else args.num_beams,
         "do_sample": args.do_sample,
         "keep_uppercase": args.keep_uppercase,
         "seed": args.seed,

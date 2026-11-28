@@ -38,7 +38,7 @@ PY
 
 echo "=== [4/5] Installing S2TT Dependencies (Preserving Native GPU PyTorch) ==="
 mkdir -p "${REPO_DIR}/data" "${REPO_DIR}/logs" "${REPO_DIR}/checkpoints" "${REPO_DIR}/outputs"
-"${PY_BIN}" -m pip install -q transformers peft "datasets<4.0.0" accelerate sacrebleu soundfile librosa evaluate bitsandbytes
+"${PY_BIN}" -m pip install -q "transformers>=5.6.0" peft "datasets<4.0.0" accelerate sacrebleu soundfile librosa evaluate
 "${PY_BIN}" -c 'import torch, transformers, peft, datasets, sacrebleu; assert torch.cuda.is_available(), "CUDA lost!"; print("DEPS_OK | CUDA:", torch.cuda.is_available(), "| transformers:", transformers.__version__, "| peft:", peft.__version__)'
 
 echo "=== [5/5] Ensuring Rclone Is Installed ==="

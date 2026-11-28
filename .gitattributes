@@ -1,0 +1,24 @@
+# Normalize text files automatically
+* text=auto
+
+# Force LF line endings for shell scripts (prevents CRLF errors on Linux/Molab)
+*.sh text eol=lf
+
+# Keep Python, YAML, JSON, and Markdown clean with LF
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+
+# Binary files
+*.pt binary
+*.pth binary
+*.bin binary
+*.safetensors binary
+*.wav binary
+*.mp3 binary
+*.flac binary
+*.ogg binary
+*.zip binary
+*.tar.gz binary

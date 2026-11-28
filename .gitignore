@@ -1,0 +1,97 @@
+# ==============================================================================
+# Credentials, Secrets & Rclone Config (NEVER COMMIT)
+# ==============================================================================
+.env
+.env.*
+!.env.example
+env_rclone.sh
+*rclone*.conf
+rclone.conf
+credentials.json
+client_secret*.json
+*token*.json
+*secret*
+*.pem
+*.key
+
+# Reference docs folder (may contain old tokens/configs from previous setups)
+_refs/
+
+# Local MCP tool folder (contains local browser profile & cookies - NEVER COMMIT)
+notebooklm-mcp/
+
+# ==============================================================================
+# Checkpoints, Model Weights & Training Artifacts
+# ==============================================================================
+checkpoints/
+runs/
+outputs/
+saved_models/
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.safetensors
+adapter_model.bin
+adapter_model.safetensors
+optimizer.pt
+scheduler.pt
+rng_state*.pth
+
+# ==============================================================================
+# Audio Cache, Datasets & HuggingFace Cache
+# ==============================================================================
+data/
+datasets/
+audio_cache/
+data_cache/
+hf_cache/
+.cache/
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.opus
+*.arrow
+*.parquet
+*.h5
+*.hdf5
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+
+# ==============================================================================
+# Logs, PID files & Temp files
+# ==============================================================================
+logs/
+*.log
+*.pid
+*.tmp
+*.bak
+nohup.out
+
+# ==============================================================================
+# Python, Virtual Environments & Notebooks
+# ==============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+.ipynb_checkpoints/
+
+# ==============================================================================
+# OS & IDE
+# ==============================================================================
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

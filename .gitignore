@@ -41,8 +41,8 @@ rng_state*.pth
 # ==============================================================================
 # Audio Cache, Datasets & HuggingFace Cache
 # ==============================================================================
-data/
-datasets/
+/data/
+/datasets/
 audio_cache/
 data_cache/
 hf_cache/

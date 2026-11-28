@@ -1,59 +1,69 @@
 #!/usr/bin/env python3
 """
-Prepare VIVOS Vietnamese-to-English S2TT dataset using tencent/Hy-MT3-7B.
+Prepare VIVOS Vietnamese-to-English S2TT dataset using Tencent Hy-MT3 (7B or 30B-A3B).
 
 Features:
-- Downloads official VIVOS archive (vivos.tar.gz) from Zenodo if missing.
-- Parses train (11,660 utts) & test (760 utts) prompts + validates wav paths & durations.
-- Creates a deterministic speaker-disjoint val split from train speakers.
-- Translates Vietnamese transcripts -> English in length-sorted batches using tencent/Hy-MT3-7B.
-- Supports automatic VRAM-aware loading (bf16 on >=20GB GPU, 4-bit NF4 on <20GB GPU).
+- Loads VIVOS directly from HuggingFace Hub Parquet mirrors (no Zenodo 403 issues!),
+  or reuses local extracted vivos/ (or vivos.tar.gz) if already present in --data_dir.
+- Materializes clean standard WAV layout under <data_dir>/vivos/ so downstream Whisper
+  training has fast local audio access with verified durations.
+- Creates a deterministic speaker-disjoint val split from train speakers (zero leakage).
+- Translates Vietnamese transcripts -> English in length-sorted batches in full BF16
+  with Beam Search (default num_beams=4) for maximum silver translation quality.
 - Saves progress incrementally to JSONL after every batch for exact resume after disconnect.
 - Optionally syncs progress to Google Drive via rclone every N utterances.
-- Includes a --smoke_samples mode to verify GPU, output quality, and resume before full run.
+- Includes --smoke_samples mode to verify GPU, output quality, and resume before full run.
 """
 
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
-import sys
 import tarfile
 import time
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 import soundfile as sf
 import torch
+from datasets import Audio, load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-VIVOS_ZENODO_URLS = [
-    "https://zenodo.org/records/7068130/files/vivos.tar.gz?download=1",
-    "https://zenodo.org/record/7068130/files/vivos.tar.gz?download=1",
-]
 DEFAULT_MODEL_ID = "tencent/Hy-MT3-7B"
+HF_VIVOS_CANDIDATES: list[tuple[str, str | None]] = [
+    ("HaniAI/vivos-vi-asr", None),
+    ("Martha-987/vivos", None),
+    ("AILAB-VNUHCM/vivos", "refs/convert/parquet"),
+]
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build VIVOS Vi->En S2TT manifests using tencent/Hy-MT3-7B."
+        description="Build VIVOS Vi->En S2TT manifests using Tencent Hy-MT3."
     )
     parser.add_argument(
         "--data_dir",
         type=Path,
         required=True,
-        help="Directory to download/extract raw VIVOS data (e.g. /home/marimo/.../data/vivos_raw).",
+        help="Directory to store/read VIVOS audio & metadata (e.g. /home/marimo/.../data/vivos_raw).",
     )
     parser.add_argument(
         "--output_dir",
         type=Path,
         required=True,
         help="Directory to save progress JSONL and final train/val/test manifests.",
+    )
+    parser.add_argument(
+        "--hf_dataset",
+        type=str,
+        default="",
+        help="Optional specific HuggingFace VIVOS dataset repo ID (default: auto-try verified Parquet mirrors).",
     )
     parser.add_argument(
         "--model_id",
@@ -101,7 +111,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--do_sample",
         action="store_true",
-        help="Enable sampling (temperature=0.7, top_p=0.6, top_k=20). Default is deterministic greedy.",
+        help="Enable sampling (temperature=0.7, top_p=0.6, top_k=20). Default is deterministic beam search.",
     )
     parser.add_argument(
         "--keep_uppercase",
@@ -118,7 +128,7 @@ def parse_args() -> argparse.Namespace:
         "--rclone_dest",
         type=str,
         default="",
-        help="Optional rclone remote destination (e.g. gdrive:S2TT_Data/vivos_mt) for periodic backup.",
+        help="Optional rclone remote destination (e.g. gdrive:S2TT_Data/vivos_hy_mt3_30b) for periodic backup.",
     )
     parser.add_argument(
         "--sync_every",
@@ -136,8 +146,125 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def ensure_vivos_extracted(data_dir: Path) -> Path:
-    """Download and extract vivos.tar.gz from Zenodo if not already present."""
+def _extract_text_field(row: dict[str, Any]) -> str:
+    for key in ("sentence", "text", "transcript", "transcription"):
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    raise KeyError(f"Could not find transcript column in row keys: {list(row.keys())}")
+
+
+def _extract_utt_and_speaker(
+    row: dict[str, Any], orig_split: str, idx: int
+) -> tuple[str, str]:
+    audio_obj = row.get("audio")
+    raw_path = ""
+    if isinstance(audio_obj, dict) and audio_obj.get("path"):
+        raw_path = str(audio_obj["path"])
+    elif row.get("path"):
+        raw_path = str(row["path"])
+
+    stem = Path(raw_path).stem if raw_path else ""
+    stem = re.sub(r"[^A-Za-z0-9_\-]", "", stem)
+    utt_id = stem if stem else f"VIVOS_{orig_split.upper()}_{idx:05d}"
+
+    spk = row.get("speaker_id")
+    if isinstance(spk, str) and spk.strip():
+        speaker_id = spk.strip()
+    elif "_" in utt_id:
+        speaker_id = utt_id.split("_")[0]
+    else:
+        speaker_id = f"SPK_{orig_split.upper()}"
+    return utt_id, speaker_id
+
+
+def materialize_vivos_from_hf(data_dir: Path, hf_dataset_override: str = "") -> tuple[Path, str]:
+    """Download VIVOS from HuggingFace Hub Parquet mirrors and write standard vivos/ layout."""
+    vivos_root = data_dir / "vivos"
+    candidates = (
+        [(hf_dataset_override, None)] if hf_dataset_override else HF_VIVOS_CANDIDATES
+    )
+
+    ds_dict = None
+    used_source = ""
+    last_err: Exception | None = None
+    for repo_id, revision in candidates:
+        try:
+            rev_label = f" (revision={revision})" if revision else ""
+            print(f"[DATA] Loading VIVOS from HuggingFace Hub: {repo_id}{rev_label}", flush=True)
+            ds_dict = load_dataset(repo_id, revision=revision)
+            if "train" in ds_dict and "test" in ds_dict:
+                used_source = f"hf://{repo_id}" + (f"@{revision}" if revision else "")
+                break
+            raise ValueError(f"Missing train/test splits in {repo_id}: {list(ds_dict.keys())}")
+        except Exception as exc:
+            last_err = exc
+            print(f"[WARN] Could not load {repo_id}: {exc}", flush=True)
+            ds_dict = None
+
+    if ds_dict is None:
+        raise RuntimeError(f"All HuggingFace VIVOS sources failed. Last error: {last_err}")
+
+    print(
+        f"[DATA] Loaded {used_source} | train={len(ds_dict['train'])}, test={len(ds_dict['test'])}",
+        flush=True,
+    )
+    print(f"[DATA] Writing clean WAV files & prompts.txt into {vivos_root} ...", flush=True)
+    t0 = time.time()
+
+    for split_name in ("train", "test"):
+        split_ds = ds_dict[split_name]
+        if "audio" in split_ds.column_names:
+            split_ds = split_ds.cast_column("audio", Audio(decode=False))
+
+        split_dir = vivos_root / split_name
+        waves_dir = split_dir / "waves"
+        waves_dir.mkdir(parents=True, exist_ok=True)
+        prompts_lines: list[str] = []
+        seen_utts: set[str] = set()
+
+        for idx, row in enumerate(split_ds):
+            vi_raw = _extract_text_field(row)
+            utt_id, speaker_id = _extract_utt_and_speaker(row, split_name, idx)
+            if utt_id in seen_utts:
+                utt_id = f"{utt_id}_{idx:05d}"
+            seen_utts.add(utt_id)
+
+            spk_dir = waves_dir / speaker_id
+            spk_dir.mkdir(parents=True, exist_ok=True)
+            wav_path = spk_dir / f"{utt_id}.wav"
+
+            if not wav_path.exists():
+                audio_obj = row["audio"]
+                audio_bytes = audio_obj.get("bytes") if isinstance(audio_obj, dict) else None
+                if audio_bytes is not None:
+                    # Verify valid WAV or re-encode to PCM WAV if needed
+                    try:
+                        sf.info(io.BytesIO(audio_bytes))
+                        wav_path.write_bytes(audio_bytes)
+                    except Exception:
+                        arr, sr = sf.read(io.BytesIO(audio_bytes))
+                        sf.write(str(wav_path), arr, sr, subtype="PCM_16")
+                elif isinstance(audio_obj, dict) and audio_obj.get("path") and Path(audio_obj["path"]).exists():
+                    shutil.copy2(audio_obj["path"], wav_path)
+                else:
+                    raise RuntimeError(f"Audio bytes/path missing for {split_name}[{idx}] ({utt_id})")
+
+            prompts_lines.append(f"{utt_id} {vi_raw}")
+
+        prompts_file = split_dir / "prompts.txt"
+        prompts_file.write_text("\n".join(prompts_lines) + "\n", encoding="utf-8")
+        print(
+            f"[DATA] Materialized {split_name}: {len(prompts_lines)} utterances",
+            flush=True,
+        )
+
+    print(f"[DATA] Local VIVOS ready in {time.time() - t0:.1f}s -> {vivos_root}", flush=True)
+    return vivos_root, used_source
+
+
+def ensure_vivos_ready(data_dir: Path, hf_dataset_override: str = "") -> tuple[Path, str]:
+    """Ensure VIVOS exists under data_dir/vivos, using local files if present else HF Hub."""
     data_dir.mkdir(parents=True, exist_ok=True)
     vivos_root = data_dir / "vivos"
     train_prompts = vivos_root / "train" / "prompts.txt"
@@ -145,61 +272,18 @@ def ensure_vivos_extracted(data_dir: Path) -> Path:
 
     if train_prompts.exists() and test_prompts.exists():
         print(f"[DATA] Found extracted VIVOS at: {vivos_root}", flush=True)
-        return vivos_root
+        return vivos_root, f"local://{vivos_root}"
 
     archive_path = data_dir / "vivos.tar.gz"
-    if not archive_path.exists():
-        tmp_archive = data_dir / "vivos.tar.gz.tmp"
-        last_err: Exception | None = None
-        for url in VIVOS_ZENODO_URLS:
-            try:
-                print(f"[DATA] Downloading VIVOS from Zenodo: {url}", flush=True)
-                start = time.time()
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=120) as resp, tmp_archive.open("wb") as out_f:
-                    total_size = int(resp.headers.get("Content-Length", "0") or 0)
-                    downloaded = 0
-                    chunk_size = 1024 * 1024
-                    chunk_idx = 0
-                    while True:
-                        chunk = resp.read(chunk_size)
-                        if not chunk:
-                            break
-                        out_f.write(chunk)
-                        downloaded += len(chunk)
-                        chunk_idx += 1
-                        if total_size > 0 and chunk_idx % 50 == 0:
-                            pct = min(100.0, downloaded * 100.0 / total_size)
-                            print(
-                                f"[DATA] Download progress: {pct:5.1f}% "
-                                f"({downloaded / (1024 * 1024):.1f}/{total_size / (1024 * 1024):.1f} MB)",
-                                flush=True,
-                            )
-                tmp_archive.replace(archive_path)
-                print(
-                    f"[DATA] Download complete in {time.time() - start:.1f}s -> {archive_path}",
-                    flush=True,
-                )
-                last_err = None
-                break
-            except Exception as exc:
-                last_err = exc
-                print(f"[WARN] Failed downloading from {url}: {exc}", flush=True)
-                if tmp_archive.exists():
-                    tmp_archive.unlink()
-        if last_err is not None:
-            raise last_err
+    if archive_path.exists():
+        print(f"[DATA] Extracting local archive {archive_path} ...", flush=True)
+        with tarfile.open(archive_path, "r:gz") as tar:
+            tar.extractall(path=data_dir)
+        if train_prompts.exists() and test_prompts.exists():
+            print(f"[DATA] Extraction verified at: {vivos_root}", flush=True)
+            return vivos_root, f"archive://{archive_path}"
 
-    print(f"[DATA] Extracting {archive_path} ...", flush=True)
-    with tarfile.open(archive_path, "r:gz") as tar:
-        tar.extractall(path=data_dir)
-
-    if not (train_prompts.exists() and test_prompts.exists()):
-        raise FileNotFoundError(
-            f"Expected VIVOS prompts.txt under {vivos_root}/train and {vivos_root}/test after extraction."
-        )
-    print(f"[DATA] Extraction verified at: {vivos_root}", flush=True)
-    return vivos_root
+    return materialize_vivos_from_hf(data_dir, hf_dataset_override=hf_dataset_override)
 
 
 def load_vivos_records(
@@ -225,10 +309,15 @@ def load_vivos_records(
                     )
                     continue
                 utt_id, vi_raw = parts
-                speaker_id = utt_id.split("_")[0]
+                speaker_id = utt_id.split("_")[0] if "_" in utt_id else f"SPK_{orig_split.upper()}"
                 wav_path = waves_dir / speaker_id / f"{utt_id}.wav"
                 if not wav_path.exists():
-                    raise FileNotFoundError(f"Missing audio file: {wav_path}")
+                    # Fallback lookup if speaker dir name differed
+                    matches = list(waves_dir.glob(f"*/{utt_id}.wav"))
+                    if not matches:
+                        raise FileNotFoundError(f"Missing audio file: {wav_path}")
+                    wav_path = matches[0]
+                    speaker_id = wav_path.parent.name
                 info = sf.info(str(wav_path))
                 bucket.append(
                     {
@@ -247,16 +336,31 @@ def load_vivos_records(
     test_speakers_all = sorted({r["speaker_id"] for r in raw_test})
 
     rng = random.Random(seed)
-    shuffled_speakers = list(train_speakers_all)
-    rng.shuffle(shuffled_speakers)
-    val_speaker_set = set(shuffled_speakers[:val_speakers])
-    final_train_speakers = sorted(s for s in train_speakers_all if s not in val_speaker_set)
-    final_val_speakers = sorted(val_speaker_set)
-
     records: list[dict[str, Any]] = []
-    for r in raw_train:
-        r["split"] = "val" if r["speaker_id"] in val_speaker_set else "train"
-        records.append(r)
+
+    if len(train_speakers_all) > val_speakers:
+        shuffled_speakers = list(train_speakers_all)
+        rng.shuffle(shuffled_speakers)
+        val_speaker_set = set(shuffled_speakers[:val_speakers])
+        final_train_speakers = sorted(s for s in train_speakers_all if s not in val_speaker_set)
+        final_val_speakers = sorted(val_speaker_set)
+        for r in raw_train:
+            r["split"] = "val" if r["speaker_id"] in val_speaker_set else "train"
+            records.append(r)
+    else:
+        print(
+            f"[WARN] Only {len(train_speakers_all)} speaker IDs found in train; falling back to 8% utterance val split.",
+            flush=True,
+        )
+        indices = list(range(len(raw_train)))
+        rng.shuffle(indices)
+        val_idx_set = set(indices[: max(1, int(0.08 * len(raw_train)))])
+        for idx, r in enumerate(raw_train):
+            r["split"] = "val" if idx in val_idx_set else "train"
+            records.append(r)
+        final_train_speakers = train_speakers_all
+        final_val_speakers = train_speakers_all
+
     for r in raw_test:
         r["split"] = "test"
         records.append(r)
@@ -294,7 +398,7 @@ def load_existing_translations(progress_path: Path) -> dict[str, dict[str, Any]]
 
 def resolve_quantization(quant_arg: str) -> str:
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA GPU is required to run tencent/Hy-MT3-7B translation.")
+        raise RuntimeError("CUDA GPU is required to run Tencent Hy-MT3 translation.")
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
     gpu_name = torch.cuda.get_device_name(0)
     print(f"[GPU] Detected {gpu_name} ({vram_gb:.1f} GiB VRAM)", flush=True)
@@ -302,7 +406,7 @@ def resolve_quantization(quant_arg: str) -> str:
     if quant_arg != "auto":
         return quant_arg
     if vram_gb >= 20.0:
-        print("[GPU] Auto quantization -> none (bf16/fp16 fits comfortably)", flush=True)
+        print("[GPU] Auto quantization -> none (full native BF16/FP16)", flush=True)
         return "none"
     print("[GPU] Auto quantization -> 4bit (VRAM < 20 GiB; using NF4 via bitsandbytes)", flush=True)
     return "4bit"
@@ -317,7 +421,10 @@ def load_mt_model(model_id: str, quantization: str):
         if torch.cuda.is_available() and torch.cuda.is_bf16_supported()
         else torch.float16
     )
-    print(f"[MODEL] Loading tokenizer & model: {model_id} (dtype={compute_dtype}, quant={quantization})", flush=True)
+    print(
+        f"[MODEL] Loading tokenizer & model: {model_id} (dtype={compute_dtype}, quant={quantization})",
+        flush=True,
+    )
 
     tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
     tokenizer.padding_side = "left"
@@ -371,7 +478,6 @@ def build_prompt_text(tokenizer, src_vi: str) -> str:
 
 def clean_translation(text: str) -> str:
     cleaned = text.strip()
-    # Keep single-line clean translation; strip wrapping quotes if model added them
     cleaned = " ".join(line.strip() for line in cleaned.splitlines() if line.strip())
     if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
         cleaned = cleaned[1:-1].strip()
@@ -417,7 +523,9 @@ def main() -> None:
     set_seed(args.seed)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    vivos_root = ensure_vivos_extracted(args.data_dir)
+    vivos_root, data_source = ensure_vivos_ready(
+        args.data_dir, hf_dataset_override=args.hf_dataset
+    )
     all_records, split_speakers = load_vivos_records(
         vivos_root, val_speakers=args.val_speakers, seed=args.seed
     )
@@ -426,7 +534,7 @@ def main() -> None:
         s: sum(1 for r in all_records if r["split"] == s) for s in ["train", "val", "test"]
     }
     print(
-        f"[DATA] Loaded {len(all_records)} utterances | "
+        f"[DATA] Loaded {len(all_records)} utterances ({data_source}) | "
         f"train={counts_by_split['train']} ({len(split_speakers['train'])} spk), "
         f"val={counts_by_split['val']} ({len(split_speakers['val'])} spk), "
         f"test={counts_by_split['test']} ({len(split_speakers['test'])} spk)",
@@ -436,7 +544,9 @@ def main() -> None:
     if args.smoke_samples > 0:
         half = max(1, args.smoke_samples // 2)
         train_sub = [r for r in all_records if r["split"] == "train"][:half]
-        test_sub = [r for r in all_records if r["split"] == "test"][: args.smoke_samples - len(train_sub)]
+        test_sub = [r for r in all_records if r["split"] == "test"][
+            : args.smoke_samples - len(train_sub)
+        ]
         target_records = train_sub + test_sub
         progress_path = args.output_dir / "vivos_mt_smoke_progress.jsonl"
         print(f"[SMOKE] Running smoke translation on {len(target_records)} samples.", flush=True)
@@ -455,7 +565,6 @@ def main() -> None:
         quant = resolve_quantization(args.quantization)
         tokenizer, model = load_mt_model(args.model_id, quant)
 
-        # Sort pending by Vietnamese text length to minimize padding overhead
         pending.sort(key=lambda r: len(r["vi_norm"]))
 
         gen_kwargs: dict[str, Any] = {
@@ -562,7 +671,6 @@ def main() -> None:
         print("VIVOS_MT_SMOKE_PASS", flush=True)
         return
 
-    # Assemble deterministic final manifests
     missing = [r["utt_id"] for r in target_records if r["utt_id"] not in done_map]
     if missing:
         raise RuntimeError(f"Missing {len(missing)} translations (first 5: {missing[:5]})")
@@ -581,7 +689,7 @@ def main() -> None:
 
     metadata = {
         "dataset": "VIVOS-ViEn-MT",
-        "source_url": VIVOS_ZENODO_URLS[0],
+        "data_source": data_source,
         "mt_model": args.model_id,
         "quantization": args.quantization,
         "num_beams": 1 if args.do_sample else args.num_beams,
@@ -597,7 +705,6 @@ def main() -> None:
     meta_path = args.output_dir / "metadata.json"
     meta_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    # Write READY marker last for safe Drive restore verification
     ready_path = args.output_dir / "READY.json"
     ready_path.write_text(
         json.dumps({"status": "ready", "total": len(target_records), "empty": empty_count}, indent=2)

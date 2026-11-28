@@ -1,0 +1,11 @@
+inherits: "base.yaml"
+
+experiment:
+  run_id: "abl_no_ctc_r16_r64_dp01"
+  notes: "Ablation 3D (No Multi-Task CTC): r_enc=16, r_dec=64, DropPath(0.1), CE loss only (ctc_weight=0.0)"
+
+multitask:
+  ctc_weight: 0.0
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/abl_no_ctc_r16_r64_dp01"

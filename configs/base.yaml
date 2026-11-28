@@ -1,0 +1,78 @@
+# Base configuration shared across all Asymmetric Dual-LoRA & Ablation runs.
+# All rank ablations inherit identical droppath, multitask, data, and training settings
+# to ensure strict ceteris-paribus comparisons.
+
+experiment:
+  run_id: "base_default"
+  seed: 42
+  notes: "Base config for Whisper-large-v3 Vi-En S2TT"
+
+model:
+  pretrained_name: "openai/whisper-large-v3"
+  dtype: "bfloat16"
+  gradient_checkpointing: false
+
+lora:
+  encoder:
+    r: 16
+    alpha: 32
+    dropout: 0.05
+    target_modules: ["q_proj", "k_proj", "v_proj", "out_proj"]
+    include_ffn: false
+  decoder:
+    r: 64
+    alpha: 128
+    dropout: 0.05
+    target_modules: ["q_proj", "k_proj", "v_proj", "out_proj"]
+    include_cross_attn: true
+    include_ffn: false
+  bias: "none"
+
+droppath:
+  enabled: true
+  scope: "decoder_lora"
+  drop_prob: 0.10
+  schedule: "linear"
+
+multitask:
+  ctc_weight: 0.30
+  ctc_head_dropout: 0.10
+  ctc_zero_infinity: true
+  label_smoothing: 0.05
+
+data:
+  vivos_audio_root: "/home/marimo/s2tt-dual-lora-whisper/data/vivos_raw/vivos"
+  manifest_dir: "/home/marimo/s2tt-dual-lora-whisper/outputs/vivos_mt_clean"
+  train_manifest: "train.jsonl"
+  val_manifest: "val.jsonl"
+  test_manifest: "test.jsonl"
+  max_duration_sec: 30.0
+  max_train_samples: 0
+  max_val_samples: 0
+  num_workers: 4
+
+training:
+  epochs: 10
+  max_steps: 0
+  per_device_train_batch_size: 16
+  gradient_accumulation_steps: 2
+  per_device_eval_batch_size: 32
+  learning_rate: 1.0e-4
+  ctc_head_lr: 5.0e-4
+  weight_decay: 0.01
+  warmup_ratio: 0.08
+  lr_scheduler: "cosine"
+  max_grad_norm: 1.0
+  eval_every_epochs: 1
+  log_every_steps: 20
+
+generation:
+  language: "vi"
+  task: "translate"
+  num_beams: 4
+  max_new_tokens: 128
+  no_repeat_ngram_size: 0  # Disabled by default to measure DropPath anti-hallucination honestly
+
+backup:
+  rclone_dest: ""
+  sync_after_eval: true

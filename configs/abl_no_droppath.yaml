@@ -1,0 +1,12 @@
+inherits: "base.yaml"
+
+experiment:
+  run_id: "abl_no_droppath_r16_r64_ctc03"
+  notes: "Ablation 2C (No DropPath): r_enc=16, r_dec=64, DropPath disabled, CTC(0.3)"
+
+droppath:
+  enabled: false
+  drop_prob: 0.0
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/abl_no_droppath_r16_r64_ctc03"

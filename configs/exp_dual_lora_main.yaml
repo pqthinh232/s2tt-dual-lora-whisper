@@ -1,0 +1,16 @@
+inherits: "base.yaml"
+
+experiment:
+  run_id: "exp_dual_lora_r16_r64_dp01_ctc03"
+  notes: "Main Proposed: Asymmetric Dual-LoRA (r_enc=16, r_dec=64) + Decoder LoRA DropPath(0.1) + Vi-Char CTC(0.3)"
+
+lora:
+  encoder:
+    r: 16
+    alpha: 32
+  decoder:
+    r: 64
+    alpha: 128
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/exp_dual_lora_r16_r64_dp01_ctc03"

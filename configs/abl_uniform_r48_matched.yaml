@@ -1,0 +1,16 @@
+inherits: "base.yaml"
+
+experiment:
+  run_id: "abl_uniform_r48_matched_dp01_ctc03"
+  notes: "Ablation 1-Matched (Parameter-Matched Uniform): r_enc=48, r_dec=48 (~47.19M LoRA params, exact match to 16/64); same DropPath(0.1) & CTC(0.3)"
+
+lora:
+  encoder:
+    r: 48
+    alpha: 96
+  decoder:
+    r: 48
+    alpha: 96
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/abl_uniform_r48_matched_dp01_ctc03"

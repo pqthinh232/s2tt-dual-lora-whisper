@@ -1,0 +1,22 @@
+inherits: "base.yaml"
+
+experiment:
+  run_id: "smoke_dual_lora_r16_r64"
+  notes: "Fast GPU smoke test: 32 train / 16 val samples, 2 optimizer steps + generate + SacreBLEU + save/load"
+
+data:
+  max_train_samples: 32
+  max_val_samples: 16
+  num_workers: 2
+
+training:
+  epochs: 1
+  max_steps: 2
+  per_device_train_batch_size: 8
+  gradient_accumulation_steps: 2
+  per_device_eval_batch_size: 8
+  log_every_steps: 1
+
+backup:
+  rclone_dest: ""
+  sync_after_eval: false

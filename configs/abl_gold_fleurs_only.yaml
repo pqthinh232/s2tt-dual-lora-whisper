@@ -1,0 +1,14 @@
+inherits: "base.yaml"
+
+experiment:
+  run_id: "abl_gold_fleurs_only_r16_r64_dp01_ctc03"
+  notes: "Data Ablation (Gold-Only ~10h): FLEURS-train only (without VIVOS silver data); same Dual-LoRA (16/64), DropPath(0.1) & CTC(0.3)"
+
+data:
+  train_manifest: "fleurs_train.jsonl"
+
+training:
+  epochs: 8
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/abl_gold_fleurs_only_r16_r64_dp01_ctc03"

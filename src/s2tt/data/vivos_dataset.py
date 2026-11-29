@@ -60,8 +60,18 @@ class VivosS2TTDataset(Dataset):
     def __len__(self) -> int:
         return len(self.rows)
 
-    def _load_audio(self, relpath: str) -> tuple[np.ndarray, float]:
-        wav_path = self.audio_root / relpath
+    def _resolve_wav_path(self, row: dict[str, Any]) -> Path:
+        if row.get("audio_abspath"):
+            return Path(str(row["audio_abspath"]))
+        rel = Path(str(row["audio_relpath"]))
+        if rel.is_absolute():
+            return rel
+        if row.get("audio_root"):
+            return Path(str(row["audio_root"])) / rel
+        return self.audio_root / rel
+
+    def _load_audio(self, row: dict[str, Any]) -> tuple[np.ndarray, float]:
+        wav_path = self._resolve_wav_path(row)
         audio, sr = sf.read(str(wav_path), dtype="float32")
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
@@ -74,7 +84,7 @@ class VivosS2TTDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         row = self.rows[idx]
-        audio, duration_sec = self._load_audio(row["audio_relpath"])
+        audio, duration_sec = self._load_audio(row)
 
         feats = self.feature_extractor(
             audio, sampling_rate=self.target_sr, return_tensors="pt"

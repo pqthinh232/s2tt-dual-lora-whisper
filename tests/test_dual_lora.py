@@ -395,9 +395,11 @@ class TestDualLoraWhisper(unittest.TestCase):
             c = load_config(cfg_dir / fname)
             self.assertEqual(c["lora"]["encoder"]["alpha"], c["lora"]["encoder"]["r"])
             self.assertEqual(c["lora"]["decoder"]["alpha"], c["lora"]["decoder"]["r"])
-            self.assertEqual(c["training"]["epochs"], 5)
-            self.assertAlmostEqual(c["training"]["learning_rate"], 5.0e-5)
+            self.assertEqual(c["training"]["epochs"], 4)
+            self.assertAlmostEqual(c["training"]["learning_rate"], 8.0e-5)
             self.assertEqual(c["training"]["per_device_eval_batch_size"], 16)
+            self.assertEqual(c["data"]["train_manifest"], "hybrid_train.jsonl")
+            self.assertEqual(c["data"]["fleurs_val_manifest"], "fleurs_val.jsonl")
             self.assertTrue(c["droppath"]["enabled"], f"{fname} must keep droppath enabled")
             self.assertAlmostEqual(c["droppath"]["drop_prob"], 0.10)
             self.assertEqual(c["droppath"]["scope"], "decoder_lora")
@@ -427,8 +429,16 @@ class TestDualLoraWhisper(unittest.TestCase):
             ["The weather is very nice today.", "Good morning to everyone in the room."],
         )
         self.assertAlmostEqual(m["bleu"], 100.0, places=1)
+        self.assertAlmostEqual(m["chrf"], 100.0, places=1)
+        self.assertAlmostEqual(m["chrfpp"], 100.0, places=1)
         self.assertAlmostEqual(m["chrf2"], 100.0, places=1)
         self.assertEqual(m["repetition_rate"], 0.0)
+
+        m_partial = compute_s2tt_metrics(
+            ["St. Peter Square had too many people today."],
+            ["The number of people in St. Peter's Square was too large."],
+        )
+        self.assertGreater(m_partial["chrf"], m_partial["chrfpp"])
 
 
 if __name__ == "__main__":

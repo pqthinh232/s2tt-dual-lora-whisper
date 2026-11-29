@@ -199,11 +199,25 @@ def main() -> None:
         )
 
     if "fleurs_test" in args.eval_sets:
-        fleurs_ds = FleursViEnDataset(
-            feature_extractor=processor.feature_extractor,
-            split="test",
-            max_samples=args.max_samples,
+        data_cfg = cfg["data"]
+        fleurs_manifest = Path(data_cfg["manifest_dir"]) / data_cfg.get(
+            "fleurs_test_manifest", "fleurs_test.jsonl"
         )
+        if fleurs_manifest.exists():
+            fleurs_ds: torch.utils.data.Dataset = VivosS2TTDataset(
+                manifest_path=fleurs_manifest,
+                audio_root=Path(data_cfg.get("fleurs_audio_root", data_cfg["vivos_audio_root"])),
+                feature_extractor=processor.feature_extractor,
+                tokenizer=processor.tokenizer,
+                ctc_vocab=None,
+                max_samples=args.max_samples,
+            )
+        else:
+            fleurs_ds = FleursViEnDataset(
+                feature_extractor=processor.feature_extractor,
+                split="test",
+                max_samples=args.max_samples,
+            )
         fleurs_loader = DataLoader(
             fleurs_ds,
             batch_size=args.batch_size,

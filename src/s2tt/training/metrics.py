@@ -71,13 +71,23 @@ def compute_s2tt_metrics(
     if len(predictions) != len(references):
         raise ValueError(f"Length mismatch: {len(predictions)} preds vs {len(references)} refs")
     if not predictions:
-        return {"num_samples": 0, "bleu": 0.0, "chrf2": 0.0, "repetition_rate": 0.0}
+        return {
+            "num_samples": 0,
+            "bleu": 0.0,
+            "chrf": 0.0,
+            "chrfpp": 0.0,
+            "chrf2": 0.0,
+            "repetition_rate": 0.0,
+        }
 
     clean_preds = [p.strip() for p in predictions]
     clean_refs = [r.strip() for r in references]
 
     bleu_res = sacrebleu.corpus_bleu(clean_preds, [clean_refs])
-    chrf_res = sacrebleu.corpus_chrf(clean_preds, [clean_refs], word_order=2)
+    # Standard character-only chrF (word_order=0) — matches "Benchmarking Open-Source Vi-En S2TT"
+    chrf_std_res = sacrebleu.corpus_chrf(clean_preds, [clean_refs], word_order=0)
+    # chrF++ (word_order=2, character + word 1/2-grams) — per GEMINI.md reporting standard
+    chrf_pp_res = sacrebleu.corpus_chrf(clean_preds, [clean_refs], word_order=2)
 
     pred_words = sum(len(WORD_RE.findall(p)) for p in clean_preds)
     ref_words = sum(len(WORD_RE.findall(r)) for r in clean_refs)
@@ -89,7 +99,9 @@ def compute_s2tt_metrics(
         "num_samples": len(clean_preds),
         "bleu": round(float(bleu_res.score), 3),
         "bleu_signature": str(bleu_res.format()),
-        "chrf2": round(float(chrf_res.score), 3),
+        "chrf": round(float(chrf_std_res.score), 3),
+        "chrfpp": round(float(chrf_pp_res.score), 3),
+        "chrf2": round(float(chrf_pp_res.score), 3),  # backward-compatible alias for chrF++
         "length_ratio": round(float(len_ratio), 4),
         **rep,
     }

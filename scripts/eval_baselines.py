@@ -25,6 +25,7 @@ from transformers import (
     WhisperForConditionalGeneration,
     WhisperProcessor,
 )
+from transformers.utils import logging as hf_logging
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
@@ -123,10 +124,14 @@ def run_seamless_m4t(items: list[dict[str, Any]], batch_size: int, device: torch
     preds: list[str] = []
     for i in range(0, len(items), batch_size):
         batch_audio = [x["audio"] for x in items[i : i + batch_size]]
-        inp = proc(audios=batch_audio, sampling_rate=16000, return_tensors="pt").to(device)
+        try:
+            inp = proc(audio=batch_audio, sampling_rate=16000, return_tensors="pt").to(device)
+        except TypeError:
+            inp = proc(audios=batch_audio, sampling_rate=16000, return_tensors="pt").to(device)
         if "input_features" in inp:
             inp["input_features"] = inp["input_features"].to(dtype)
-        ids = model.generate(**inp, tgt_lang="eng", num_beams=4, max_new_tokens=128)
+        with torch.amp.autocast(device_type=device.type, dtype=dtype, enabled=(device.type == "cuda")):
+            ids = model.generate(**inp, tgt_lang="eng", num_beams=4, max_new_tokens=128)
         preds.extend(t.strip() for t in proc.batch_decode(ids, skip_special_tokens=True))
     return preds
 
@@ -175,17 +180,33 @@ def main() -> None:
     )
 
     items = load_raw_items(args)
-    if args.baseline == "zero_shot_whisper":
-        preds = run_zero_shot_whisper(items, args.batch_size, device, dtype)
-    elif args.baseline == "seamless_m4t":
-        preds = run_seamless_m4t(items, args.batch_size, device, dtype)
-    else:
-        preds = run_cascaded(items, args.batch_size, device, dtype)
+    prev_verbosity = hf_logging.get_verbosity()
+    hf_logging.set_verbosity_error()
+    try:
+        if args.baseline == "zero_shot_whisper":
+            preds = run_zero_shot_whisper(items, args.batch_size, device, dtype)
+        elif args.baseline == "seamless_m4t":
+            preds = run_seamless_m4t(items, args.batch_size, device, dtype)
+        else:
+            preds = run_cascaded(items, args.batch_size, device, dtype)
+    finally:
+        hf_logging.set_verbosity(prev_verbosity)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     refs = [x["en"] for x in items]
     vis = [x["vi_norm"] for x in items]
+    seen = [bool(x.get("is_seen_in_train", False)) for x in items]
     metrics = compute_s2tt_metrics(preds, refs, sources=vis, compute_comet=args.compute_comet)
-    out = {"baseline": args.baseline, "benchmark": args.benchmark, "metrics": metrics}
+    out: dict[str, Any] = {"baseline": args.baseline, "benchmark": args.benchmark, "metrics": metrics}
+    unseen_idx = [i for i, s in enumerate(seen) if not s]
+    if unseen_idx and len(unseen_idx) < len(items):
+        out["unseen_metrics"] = compute_s2tt_metrics(
+            [preds[i] for i in unseen_idx],
+            [refs[i] for i in unseen_idx],
+            sources=[vis[i] for i in unseen_idx],
+            compute_comet=args.compute_comet,
+        )
 
     pred_file = args.output_dir / f"{args.baseline}_{args.benchmark}_preds.jsonl"
     with pred_file.open("w", encoding="utf-8", newline="\n") as f:

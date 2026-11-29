@@ -155,7 +155,24 @@ def main() -> None:
         max_duration_sec=float(data_cfg.get("max_duration_sec", 30.0)),
         max_samples=int(data_cfg.get("max_val_samples", 0)),
     )
-    print(f"[DATA] train={len(train_ds)} | val={len(val_ds)}", flush=True)
+
+    fleurs_val_ds: VivosS2TTDataset | None = None
+    fleurs_val_name = str(data_cfg.get("fleurs_val_manifest", "")).strip()
+    if fleurs_val_name and (manifest_dir / fleurs_val_name).exists():
+        fleurs_val_ds = VivosS2TTDataset(
+            manifest_path=manifest_dir / fleurs_val_name,
+            audio_root=Path(data_cfg.get("fleurs_audio_root", audio_root)),
+            feature_extractor=processor.feature_extractor,
+            tokenizer=processor.tokenizer,
+            ctc_vocab=ctc_vocab,
+            max_duration_sec=float(data_cfg.get("max_duration_sec", 30.0)),
+            max_samples=int(data_cfg.get("max_val_samples", 0)),
+        )
+    print(
+        f"[DATA] train={len(train_ds)} | vivos_val={len(val_ds)} | "
+        f"fleurs_val={len(fleurs_val_ds) if fleurs_val_ds is not None else 0}",
+        flush=True,
+    )
 
     gen_cfg = cfg.get("generation", {})
     prefix_ids = get_whisper_forced_prefix_ids(
@@ -187,6 +204,18 @@ def main() -> None:
         pin_memory=torch.cuda.is_available(),
         collate_fn=collator,
     )
+    fleurs_val_loader = (
+        DataLoader(
+            fleurs_val_ds,
+            batch_size=int(cfg["training"]["per_device_eval_batch_size"]),
+            shuffle=False,
+            num_workers=num_workers,
+            pin_memory=torch.cuda.is_available(),
+            collate_fn=collator,
+        )
+        if fleurs_val_ds is not None
+        else None
+    )
 
     trainer = DualLoraTrainer(
         model=model,
@@ -195,6 +224,7 @@ def main() -> None:
         val_loader=val_loader,
         cfg=cfg,
         output_dir=args.output_dir,
+        fleurs_val_loader=fleurs_val_loader,
     )
 
     if args.resume_from_checkpoint is not None:

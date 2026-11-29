@@ -86,8 +86,17 @@ class FleursViEnDataset(Dataset):
 
 
 def collate_eval_batch(features: list[dict[str, Any]]) -> dict[str, Any]:
+    import math
+
+    enc_lens = [
+        int(f["encoder_input_length"])
+        if "encoder_input_length" in f
+        else max(1, min(1500, math.ceil(float(f.get("duration_sec", 5.0)) * 50.0)))
+        for f in features
+    ]
     return {
         "input_features": torch.stack([f["input_features"] for f in features], dim=0),
+        "encoder_input_lengths": torch.tensor(enc_lens, dtype=torch.long),
         "utt_ids": [f["utt_id"] for f in features],
         "vi_norms": [f["vi_norm"] for f in features],
         "en_refs": [f["en"] for f in features],

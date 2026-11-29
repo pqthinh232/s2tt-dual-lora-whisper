@@ -93,11 +93,13 @@ class DualLoraTrainer:
         cfg: dict[str, Any],
         output_dir: Path,
         device: torch.device | None = None,
+        fleurs_val_loader: DataLoader | None = None,
     ) -> None:
         self.model = model
         self.processor = processor
         self.train_loader = train_loader
         self.val_loader = val_loader
+        self.fleurs_val_loader = fleurs_val_loader
         self.cfg = cfg
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -452,27 +454,47 @@ class DualLoraTrainer:
                 self.max_steps > 0 and self.global_step >= self.max_steps
             ):
                 val_res = self.evaluate(
-                    save_preds_path=self.output_dir / "predictions" / f"val_epoch_{epoch:02d}.jsonl"
+                    loader=self.val_loader,
+                    save_preds_path=self.output_dir / "predictions" / f"val_epoch_{epoch:02d}.jsonl",
                 )
                 ep_metrics["val_full"] = val_res["full"]
                 ep_metrics["val_unseen"] = val_res["unseen"]
 
                 unseen_bleu = float(val_res["unseen"]["bleu"])
-                print(
-                    f"[EPOCH_COMPLETE] ep={epoch} | train_loss={ep_metrics['train_loss']:.4f} | "
-                    f"val_full_bleu={val_res['full']['bleu']:.2f} | "
-                    f"val_unseen_bleu={unseen_bleu:.2f} | "
-                    f"val_unseen_chrf={val_res['unseen']['chrf2']:.2f} | "
-                    f"val_unseen_rep={val_res['unseen']['repetition_rate']:.2f}%",
-                    flush=True,
-                )
+                if self.fleurs_val_loader is not None:
+                    fleurs_res = self.evaluate(
+                        loader=self.fleurs_val_loader,
+                        save_preds_path=self.output_dir / "predictions" / f"fleurs_val_epoch_{epoch:02d}.jsonl",
+                    )
+                    ep_metrics["fleurs_val"] = fleurs_res["full"]
+                    fleurs_bleu = float(fleurs_res["full"]["bleu"])
+                    selection_score = (2.0 * unseen_bleu * fleurs_bleu) / max(1e-6, unseen_bleu + fleurs_bleu)
+                    ep_metrics["val_harmonic_bleu"] = round(selection_score, 3)
+                    print(
+                        f"[EPOCH_COMPLETE] ep={epoch} | train_loss={ep_metrics['train_loss']:.4f} | "
+                        f"vivos_unseen_bleu={unseen_bleu:.2f} | "
+                        f"fleurs_dev_bleu={fleurs_bleu:.2f} (chrF={fleurs_res['full']['chrf']:.2f}, "
+                        f"chrF++={fleurs_res['full']['chrfpp']:.2f}) | "
+                        f"H_bleu={selection_score:.2f} | fleurs_rep={fleurs_res['full']['repetition_rate']:.2f}%",
+                        flush=True,
+                    )
+                else:
+                    selection_score = unseen_bleu
+                    print(
+                        f"[EPOCH_COMPLETE] ep={epoch} | train_loss={ep_metrics['train_loss']:.4f} | "
+                        f"val_full_bleu={val_res['full']['bleu']:.2f} | "
+                        f"val_unseen_bleu={unseen_bleu:.2f} | "
+                        f"val_unseen_chrf={val_res['unseen']['chrf2']:.2f} | "
+                        f"val_unseen_rep={val_res['unseen']['repetition_rate']:.2f}%",
+                        flush=True,
+                    )
 
-                if unseen_bleu > self.best_val_unseen_bleu:
-                    self.best_val_unseen_bleu = unseen_bleu
+                if selection_score > self.best_val_unseen_bleu:
+                    self.best_val_unseen_bleu = selection_score
                     self.best_epoch = epoch
                     self.save_checkpoint("best_val_unseen", epoch=epoch, extra_metrics=ep_metrics)
                     print(
-                        f"[BEST] New best_val_unseen checkpoint at epoch={epoch} (BLEU={unseen_bleu:.3f})",
+                        f"[BEST] New best_val_unseen checkpoint at epoch={epoch} (score={selection_score:.3f})",
                         flush=True,
                     )
 

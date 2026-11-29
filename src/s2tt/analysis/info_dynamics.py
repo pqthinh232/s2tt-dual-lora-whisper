@@ -57,6 +57,10 @@ def extract_pooled_representations(
     Returns: (enc_reps [N, D], dec_reps [N, D]) in float32 numpy arrays.
     """
     whisper_model.eval()
+    if hasattr(processor.tokenizer, "set_prefix_tokens"):
+        processor.tokenizer.set_prefix_tokens(
+            language="vi", task="translate", predict_timestamps=False
+        )
     enc_list: list[np.ndarray] = []
     dec_list: list[np.ndarray] = []
     collected = 0

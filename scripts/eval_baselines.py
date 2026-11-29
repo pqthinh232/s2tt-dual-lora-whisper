@@ -115,7 +115,18 @@ def run_zero_shot_whisper(items: list[dict[str, Any]], batch_size: int, device: 
 @torch.inference_mode()
 def run_seamless_m4t(items: list[dict[str, Any]], batch_size: int, device: torch.device, dtype: torch.dtype) -> list[str]:
     model_id = "facebook/seamless-m4t-v2-large"
-    proc = AutoProcessor.from_pretrained(model_id)
+    try:
+        proc = AutoProcessor.from_pretrained(model_id, use_fast=False)
+    except Exception:
+        from transformers import (
+            SeamlessM4TFeatureExtractor,
+            SeamlessM4TProcessor,
+            SeamlessM4TTokenizer,
+        )
+
+        fe = SeamlessM4TFeatureExtractor.from_pretrained(model_id)
+        tok = SeamlessM4TTokenizer.from_pretrained(model_id)
+        proc = SeamlessM4TProcessor(feature_extractor=fe, tokenizer=tok)
     try:
         model = SeamlessM4Tv2ForSpeechToText.from_pretrained(model_id, dtype=dtype).to(device).eval()
     except TypeError:

@@ -72,6 +72,11 @@ def run_generation_eval(
     if no_rep > 0:
         gen_kwargs["no_repeat_ngram_size"] = no_rep
 
+    if getattr(model, "generation_config", None) is not None:
+        model.generation_config.max_length = None
+    elif getattr(getattr(model, "whisper", None), "generation_config", None) is not None:
+        model.whisper.generation_config.max_length = None
+
     all_preds, all_refs, all_vis, all_utts, all_seen = [], [], [], [], []
     for batch in loader:
         feats = batch["input_features"].to(device=device, dtype=amp_dtype if device.type == "cuda" else torch.float32)
@@ -82,7 +87,9 @@ def run_generation_eval(
         ):
             pred_ids = model.generate(input_features=feats, **gen_kwargs)
 
-        decoded = processor.batch_decode(pred_ids, skip_special_tokens=True)
+        decoded = processor.batch_decode(
+            pred_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
+        )
         all_preds.extend(d.strip() for d in decoded)
         all_refs.extend(batch["en_refs"])
         all_vis.extend(batch["vi_norms"])

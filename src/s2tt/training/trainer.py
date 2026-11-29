@@ -274,6 +274,10 @@ class DualLoraTrainer:
         if no_repeat_ngram_size > 0:
             gen_kwargs["no_repeat_ngram_size"] = no_repeat_ngram_size
 
+        # Avoid noisy transformers warning when max_new_tokens overrides default max_length=448
+        if getattr(self.model.whisper, "generation_config", None) is not None:
+            self.model.whisper.generation_config.max_length = None
+
         all_preds: list[str] = []
         all_refs: list[str] = []
         all_utts: list[str] = []
@@ -289,7 +293,9 @@ class DualLoraTrainer:
             ):
                 pred_ids = self.model.generate(input_features=feats, **gen_kwargs)
 
-            decoded = self.processor.batch_decode(pred_ids, skip_special_tokens=True)
+            decoded = self.processor.batch_decode(
+                pred_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
+            )
             all_preds.extend(d.strip() for d in decoded)
             all_refs.extend(batch["en_refs"])
             all_utts.extend(batch["utt_ids"])
@@ -346,6 +352,11 @@ class DualLoraTrainer:
             for step_idx, batch in enumerate(self.train_loader):
                 feats = batch["input_features"].to(self.device)
                 labels = batch["labels"].to(self.device)
+                dec_in = (
+                    batch["decoder_input_ids"].to(self.device)
+                    if "decoder_input_ids" in batch
+                    else None
+                )
                 enc_lens = batch["encoder_input_lengths"].to(self.device)
                 ctc_labels = batch["ctc_labels"].to(self.device) if "ctc_labels" in batch else None
                 ctc_lens = batch["ctc_label_lengths"].to(self.device) if "ctc_label_lengths" in batch else None
@@ -357,6 +368,7 @@ class DualLoraTrainer:
                 ):
                     out = self.model(
                         input_features=feats,
+                        decoder_input_ids=dec_in,
                         labels=labels,
                         ctc_labels=ctc_labels,
                         ctc_label_lengths=ctc_lens,

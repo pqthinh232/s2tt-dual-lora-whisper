@@ -108,6 +108,7 @@ class WhisperDualLoraMultiTask(nn.Module):
         self,
         input_features: torch.Tensor,
         labels: torch.Tensor | None = None,
+        decoder_input_ids: torch.Tensor | None = None,
         ctc_labels: torch.Tensor | None = None,
         ctc_label_lengths: torch.Tensor | None = None,
         encoder_input_lengths: torch.Tensor | None = None,
@@ -115,6 +116,7 @@ class WhisperDualLoraMultiTask(nn.Module):
     ) -> dict[str, Any]:
         outputs = self.whisper(
             input_features=input_features,
+            decoder_input_ids=decoder_input_ids,
             labels=labels,
             output_hidden_states=output_hidden_states,
             return_dict=True,

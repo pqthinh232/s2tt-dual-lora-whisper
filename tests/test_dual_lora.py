@@ -286,7 +286,7 @@ class TestDualLoraWhisper(unittest.TestCase):
 
     def test_collator_preserves_eos_token(self) -> None:
         eos_id = 50257  # Whisper pad_token_id == eos_token_id == 50257
-        prefix = (50258, 50278, 50359, 50364)
+        prefix = (50258, 50278, 50359, 50364)  # [<|sot|>, <|vi|>, <|translate|>, <|notimestamps|>]
         collator = WhisperMultiTaskCollator(
             eos_token_id=eos_id,
             prefix_token_ids=prefix,
@@ -317,17 +317,29 @@ class TestDualLoraWhisper(unittest.TestCase):
         ]
         batch = collator(features)
         labels = batch["labels"]
-        self.assertEqual(tuple(labels.shape), (2, len(prefix) + 5))
+        dec_in = batch["decoder_input_ids"]
+        # Sequence length = len(prefix) + len(tgt) - 1 = 4 + 5 - 1 = 8
+        self.assertEqual(tuple(labels.shape), (2, len(prefix) + 5 - 1))
+        self.assertEqual(tuple(dec_in.shape), tuple(labels.shape))
 
-        for row_idx, target_len in [(0, 3), (1, 5)]:
-            row = labels[row_idx].tolist()
-            # Prefix masked to -100
-            self.assertEqual(row[: len(prefix)], [-100] * len(prefix))
-            # True final EOS token is PRESERVED (NOT masked to -100!)
-            eos_pos = len(prefix) + target_len - 1
-            self.assertEqual(row[eos_pos], eos_id, f"Row {row_idx} lost its true EOS token!")
-            # All padding positions strictly after EOS are -100
-            self.assertEqual(row[eos_pos + 1 :], [-100] * (len(row) - eos_pos - 1))
+        for row_idx, tgt_tokens in [(0, [100, 200, eos_id]), (1, [300, 400, 500, 600, eos_id])]:
+            lbl_row = labels[row_idx].tolist()
+            din_row = dec_in[row_idx].tolist()
+            # 1. decoder_input_ids MUST start with exact uncorrupted Whisper prefix (NEVER pad_token_id!)
+            self.assertEqual(din_row[: len(prefix)], list(prefix))
+            # 2. Position len(prefix)-1 (<|notimestamps|>) must predict tgt_tokens[0]
+            self.assertEqual(lbl_row[: len(prefix) - 1], [-100] * (len(prefix) - 1))
+            self.assertEqual(lbl_row[len(prefix) - 1], tgt_tokens[0])
+            # 3. Causal alignment: dec_in[len(prefix) + j] == tgt_tokens[j] predicts lbl[len(prefix) + j] == tgt_tokens[j+1]
+            for j in range(len(tgt_tokens) - 1):
+                self.assertEqual(din_row[len(prefix) + j], tgt_tokens[j])
+                self.assertEqual(lbl_row[len(prefix) + j], tgt_tokens[j + 1])
+            # 4. Final non-(-100) token in labels MUST be true eos_token_id
+            eos_pos = len(prefix) - 1 + len(tgt_tokens) - 1
+            self.assertEqual(lbl_row[eos_pos], eos_id, f"Row {row_idx} lost its true EOS token!")
+            # 5. All padding strictly after EOS is -100 in labels and eos_id in decoder_input_ids
+            self.assertEqual(lbl_row[eos_pos + 1 :], [-100] * (len(lbl_row) - eos_pos - 1))
+            self.assertEqual(din_row[eos_pos + 1 :], [eos_id] * (len(din_row) - eos_pos - 1))
 
         # Check CTC flat concatenation & lengths
         self.assertEqual(batch["ctc_label_lengths"].tolist(), [3, 5])

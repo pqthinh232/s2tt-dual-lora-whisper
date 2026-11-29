@@ -114,20 +114,24 @@ class VivosS2TTDataset(Dataset):
 @dataclass
 class WhisperMultiTaskCollator:
     """
-    EOS-Safe DataCollator for Whisper Multi-Task S2TT.
+    EOS-Safe & Prefix-Aligned DataCollator for Whisper Multi-Task S2TT.
 
-    CRITICAL: In Whisper, `pad_token_id == eos_token_id` (50257).
-    Naive `labels[labels == pad_token_id] = -100` corrupts the true final EOS token!
-    Instead, this collator:
-    1. Prepends fixed Whisper prompt prefix (optional, e.g. [<|startoftranscript|>, <|vi|>, <|translate|>, <|notimestamps|>])
-       if requested, OR keeps target+EOS labels when using Whisper's automatic decoder_input_ids shifting.
-    2. Pads variable-length label sequences directly with `-100` so the real final `eos_token_id`
-       is ALWAYS preserved intact for cross-entropy supervision!
+    CRITICAL WHISPER GOTCHAS HANDLED EXPLICITLY:
+    1. `pad_token_id == eos_token_id` (50257): never replace `eos_token_id` with `-100`;
+       pad `labels` directly with `-100` so the true final EOS is always supervised.
+    2. Prefix masking with `shift_tokens_right`: if `-100` is placed at prefix positions in
+       `labels` without passing explicit `decoder_input_ids`, Whisper's `shift_tokens_right`
+       replaces those `-100`s with `pad_token_id` (50257), destroying `<|vi|><|translate|><|notimestamps|>`!
+    Therefore, when `prefix_token_ids` is non-empty, we build BOTH `decoder_input_ids` and
+    `labels` explicitly with exact causal 1-step alignment:
+      decoder_input_ids = [p_0, p_1, ..., p_{P-1}, t_0, ..., t_{K-1}]  (padded with eos_token_id)
+      labels            = [-100, ..., -100 (P-1 times), t_0, ..., t_{K-1}, eos_token_id] (padded with -100)
+    So position P-1 (input = `<|notimestamps|>`) predicts `t_0`, matching `generate()` 100%!
     """
 
     eos_token_id: int
     prefix_token_ids: tuple[int, ...] = ()
-    mask_prefix_in_loss: bool = False
+    mask_prefix_in_loss: bool = True
     include_ctc: bool = True
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
@@ -136,22 +140,35 @@ class WhisperMultiTaskCollator:
             [int(f["encoder_input_length"]) for f in features], dtype=torch.long
         )
 
-        # Build labels padded directly with -100 (NEVER replacing eos_token_id!)
         prefix = list(self.prefix_token_ids)
-        full_seqs: list[list[int]] = []
-        for f in features:
-            seq = list(f["label_ids"])
-            # Ensure sequence ends with exactly one real eos_token_id
-            if not seq or seq[-1] != self.eos_token_id:
-                seq.append(self.eos_token_id)
-            full_seqs.append(prefix + seq)
+        dec_in_seqs: list[list[int]] = []
+        label_seqs: list[list[int]] = []
 
-        max_len = max(len(s) for s in full_seqs)
-        labels = torch.full((len(full_seqs), max_len), -100, dtype=torch.long)
-        for i, seq in enumerate(full_seqs):
+        for f in features:
+            # Ensure target sequence ends with exactly one true eos_token_id
+            tgt = list(f["label_ids"])
+            if not tgt or tgt[-1] != self.eos_token_id:
+                tgt.append(self.eos_token_id)
+
+            if prefix:
+                # Causal next-token alignment:
+                # decoder_input_ids: prefix + tgt[:-1] (i.e. all target tokens before final EOS)
+                # labels:            prefix[1:] (masked to -100 if mask_prefix_in_loss) + tgt (including final EOS)
+                dec_in = prefix + tgt[:-1]
+                lbl_prefix = (
+                    [-100] * (len(prefix) - 1) if self.mask_prefix_in_loss else prefix[1:]
+                )
+                lbl = lbl_prefix + tgt
+                assert len(dec_in) == len(lbl), f"Length mismatch: {len(dec_in)} vs {len(lbl)}"
+                dec_in_seqs.append(dec_in)
+                label_seqs.append(lbl)
+            else:
+                label_seqs.append(tgt)
+
+        max_len = max(len(s) for s in label_seqs)
+        labels = torch.full((len(label_seqs), max_len), -100, dtype=torch.long)
+        for i, seq in enumerate(label_seqs):
             labels[i, : len(seq)] = torch.tensor(seq, dtype=torch.long)
-            if self.mask_prefix_in_loss and prefix:
-                labels[i, : len(prefix)] = -100
 
         batch: dict[str, Any] = {
             "input_features": input_features,
@@ -163,10 +180,17 @@ class WhisperMultiTaskCollator:
             "is_seen_in_train": [bool(f.get("is_seen_in_train", False)) for f in features],
         }
 
+        if dec_in_seqs:
+            decoder_input_ids = torch.full(
+                (len(dec_in_seqs), max_len), self.eos_token_id, dtype=torch.long
+            )
+            for i, seq in enumerate(dec_in_seqs):
+                decoder_input_ids[i, : len(seq)] = torch.tensor(seq, dtype=torch.long)
+            batch["decoder_input_ids"] = decoder_input_ids
+
         if self.include_ctc and "ctc_label_ids" in features[0]:
             ctc_seqs = [f["ctc_label_ids"] for f in features]
             ctc_lengths = torch.tensor([len(s) for s in ctc_seqs], dtype=torch.long)
-            # Concatenated 1D targets (standard efficient format for nn.CTCLoss)
             ctc_flat = [tok for seq in ctc_seqs for tok in seq]
             batch["ctc_labels"] = torch.tensor(ctc_flat, dtype=torch.long)
             batch["ctc_label_lengths"] = ctc_lengths

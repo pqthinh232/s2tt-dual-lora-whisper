@@ -393,6 +393,11 @@ class TestDualLoraWhisper(unittest.TestCase):
         ]
         for fname in rank_configs:
             c = load_config(cfg_dir / fname)
+            self.assertEqual(c["lora"]["encoder"]["alpha"], c["lora"]["encoder"]["r"])
+            self.assertEqual(c["lora"]["decoder"]["alpha"], c["lora"]["decoder"]["r"])
+            self.assertEqual(c["training"]["epochs"], 5)
+            self.assertAlmostEqual(c["training"]["learning_rate"], 5.0e-5)
+            self.assertEqual(c["training"]["per_device_eval_batch_size"], 16)
             self.assertTrue(c["droppath"]["enabled"], f"{fname} must keep droppath enabled")
             self.assertAlmostEqual(c["droppath"]["drop_prob"], 0.10)
             self.assertEqual(c["droppath"]["scope"], "decoder_lora")

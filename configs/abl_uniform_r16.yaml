@@ -7,10 +7,10 @@ experiment:
 lora:
   encoder:
     r: 16
-    alpha: 32
+    alpha: 16
   decoder:
     r: 16
-    alpha: 32
+    alpha: 16
 
 backup:
   rclone_dest: "gdrive:S2TT_Runs/abl_uniform_r16_dp01_ctc03"

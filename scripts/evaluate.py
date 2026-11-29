@@ -12,6 +12,7 @@ from typing import Any
 import torch
 from torch.utils.data import DataLoader
 from transformers import WhisperForConditionalGeneration, WhisperProcessor
+from transformers.utils import logging as hf_logging
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
@@ -43,7 +44,7 @@ def parse_args() -> argparse.Namespace:
         default=["vivos_test", "fleurs_test"],
         help="Benchmarks to evaluate.",
     )
-    parser.add_argument("--batch_size", type=int, default=32)
+    parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--merge_before_eval", action="store_true", help="Export clean merged model before eval.")
     parser.add_argument("--compute_comet", action="store_true", help="Also compute COMET (requires unbabel-comet).")
     parser.add_argument("--max_samples", type=int, default=0, help="Optional cap for quick debug.")
@@ -78,23 +79,32 @@ def run_generation_eval(
         model.whisper.generation_config.max_length = None
 
     all_preds, all_refs, all_vis, all_utts, all_seen = [], [], [], [], []
-    for batch in loader:
-        feats = batch["input_features"].to(device=device, dtype=amp_dtype if device.type == "cuda" else torch.float32)
-        with torch.amp.autocast(
-            device_type=device.type,
-            dtype=amp_dtype,
-            enabled=(device.type == "cuda" and amp_dtype != torch.float32),
-        ):
-            pred_ids = model.generate(input_features=feats, **gen_kwargs)
+    prev_verbosity = hf_logging.get_verbosity()
+    hf_logging.set_verbosity_error()
+    try:
+        for batch in loader:
+            feats = batch["input_features"].to(
+                device=device, dtype=amp_dtype if device.type == "cuda" else torch.float32
+            )
+            with torch.amp.autocast(
+                device_type=device.type,
+                dtype=amp_dtype,
+                enabled=(device.type == "cuda" and amp_dtype != torch.float32),
+            ):
+                pred_ids = model.generate(input_features=feats, **gen_kwargs)
 
-        decoded = processor.batch_decode(
-            pred_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
-        )
-        all_preds.extend(d.strip() for d in decoded)
-        all_refs.extend(batch["en_refs"])
-        all_vis.extend(batch["vi_norms"])
-        all_utts.extend(batch["utt_ids"])
-        all_seen.extend(batch["is_seen_in_train"])
+            decoded = processor.batch_decode(
+                pred_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
+            )
+            all_preds.extend(d.strip() for d in decoded)
+            all_refs.extend(batch["en_refs"])
+            all_vis.extend(batch["vi_norms"])
+            all_utts.extend(batch["utt_ids"])
+            all_seen.extend(batch["is_seen_in_train"])
+    finally:
+        hf_logging.set_verbosity(prev_verbosity)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     out_pred_path.parent.mkdir(parents=True, exist_ok=True)
     with out_pred_path.open("w", encoding="utf-8", newline="\n") as f:

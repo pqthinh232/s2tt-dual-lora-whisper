@@ -15,13 +15,13 @@ model:
 lora:
   encoder:
     r: 16
-    alpha: 32
+    alpha: 16
     dropout: 0.05
     target_modules: ["q_proj", "k_proj", "v_proj", "out_proj"]
     include_ffn: false
   decoder:
     r: 64
-    alpha: 128
+    alpha: 64
     dropout: 0.05
     target_modules: ["q_proj", "k_proj", "v_proj", "out_proj"]
     include_cross_attn: true
@@ -38,7 +38,7 @@ multitask:
   ctc_weight: 0.30
   ctc_head_dropout: 0.10
   ctc_zero_infinity: true
-  label_smoothing: 0.05
+  label_smoothing: 0.10
 
 data:
   vivos_audio_root: "/home/marimo/s2tt-dual-lora-whisper/data/vivos_raw/vivos"
@@ -52,15 +52,15 @@ data:
   num_workers: 4
 
 training:
-  epochs: 10
+  epochs: 5
   max_steps: 0
   per_device_train_batch_size: 16
   gradient_accumulation_steps: 2
-  per_device_eval_batch_size: 32
-  learning_rate: 1.0e-4
-  ctc_head_lr: 5.0e-4
-  weight_decay: 0.01
-  warmup_ratio: 0.08
+  per_device_eval_batch_size: 16
+  learning_rate: 5.0e-5
+  ctc_head_lr: 3.0e-4
+  weight_decay: 0.05
+  warmup_ratio: 0.10
   lr_scheduler: "cosine"
   max_grad_norm: 1.0
   eval_every_epochs: 1

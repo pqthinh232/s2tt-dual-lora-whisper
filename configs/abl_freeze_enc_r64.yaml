@@ -10,7 +10,7 @@ lora:
     alpha: 0
   decoder:
     r: 64
-    alpha: 128
+    alpha: 64
 
 backup:
   rclone_dest: "gdrive:S2TT_Runs/abl_freeze_enc_r0_r64_dp01_ctc03"

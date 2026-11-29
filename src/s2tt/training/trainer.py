@@ -16,6 +16,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 from transformers import get_cosine_schedule_with_warmup, get_linear_schedule_with_warmup
+from transformers.utils import logging as hf_logging
 
 from s2tt.models.whisper_multitask import WhisperDualLoraMultiTask
 from s2tt.training.metrics import compute_s2tt_metrics
@@ -278,29 +279,42 @@ class DualLoraTrainer:
         if getattr(self.model.whisper, "generation_config", None) is not None:
             self.model.whisper.generation_config.max_length = None
 
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
         all_preds: list[str] = []
         all_refs: list[str] = []
         all_utts: list[str] = []
         all_vis: list[str] = []
         all_seen: list[bool] = []
 
-        for batch in eval_loader:
-            feats = batch["input_features"].to(device=self.device, dtype=self.amp_dtype if self.device.type == "cuda" else torch.float32)
-            with torch.amp.autocast(
-                device_type=self.device.type,
-                dtype=self.amp_dtype,
-                enabled=(self.device.type == "cuda" and self.amp_dtype != torch.float32),
-            ):
-                pred_ids = self.model.generate(input_features=feats, **gen_kwargs)
+        prev_verbosity = hf_logging.get_verbosity()
+        hf_logging.set_verbosity_error()
+        try:
+            for batch in eval_loader:
+                feats = batch["input_features"].to(
+                    device=self.device,
+                    dtype=self.amp_dtype if self.device.type == "cuda" else torch.float32,
+                )
+                with torch.amp.autocast(
+                    device_type=self.device.type,
+                    dtype=self.amp_dtype,
+                    enabled=(self.device.type == "cuda" and self.amp_dtype != torch.float32),
+                ):
+                    pred_ids = self.model.generate(input_features=feats, **gen_kwargs)
 
-            decoded = self.processor.batch_decode(
-                pred_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
-            )
-            all_preds.extend(d.strip() for d in decoded)
-            all_refs.extend(batch["en_refs"])
-            all_utts.extend(batch["utt_ids"])
-            all_vis.extend(batch["vi_norms"])
-            all_seen.extend(batch["is_seen_in_train"])
+                decoded = self.processor.batch_decode(
+                    pred_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
+                )
+                all_preds.extend(d.strip() for d in decoded)
+                all_refs.extend(batch["en_refs"])
+                all_utts.extend(batch["utt_ids"])
+                all_vis.extend(batch["vi_norms"])
+                all_seen.extend(batch["is_seen_in_train"])
+        finally:
+            hf_logging.set_verbosity(prev_verbosity)
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
 
         full_metrics = compute_s2tt_metrics(all_preds, all_refs)
         unseen_indices = [i for i, seen in enumerate(all_seen) if not seen]

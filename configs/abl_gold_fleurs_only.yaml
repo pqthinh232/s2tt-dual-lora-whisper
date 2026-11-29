@@ -8,7 +8,9 @@ data:
   train_manifest: "fleurs_train.jsonl"
 
 training:
-  epochs: 8
+  epochs: 6
+  learning_rate: 5.0e-5
+  ctc_head_lr: 2.5e-4
 
 backup:
   rclone_dest: "gdrive:S2TT_Runs/abl_gold_fleurs_only_r16_r64_dp01_ctc03"

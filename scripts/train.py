@@ -40,6 +40,12 @@ def parse_args() -> argparse.Namespace:
         help="Optional checkpoint directory (e.g. <output_dir>/latest) for exact resume.",
     )
     parser.add_argument(
+        "--init_from_checkpoint",
+        type=Path,
+        default=None,
+        help="Optional checkpoint directory (e.g. Stage-1 best_val_unseen) to initialize adapter weights with a fresh optimizer/schedule.",
+    )
+    parser.add_argument(
         "--override",
         action="append",
         default=[],
@@ -96,6 +102,17 @@ def main() -> None:
         if vocab_path.exists():
             ctc_vocab = VietnameseCharCTCVocab.load(vocab_path)
             print(f"[CTC] Loaded existing CTC vocab ({len(ctc_vocab)} chars) from {vocab_path}", flush=True)
+        elif (
+            args.init_from_checkpoint is not None
+            and (args.init_from_checkpoint.parent / "ctc_vocab.json").exists()
+        ):
+            init_vocab = args.init_from_checkpoint.parent / "ctc_vocab.json"
+            ctc_vocab = VietnameseCharCTCVocab.load(init_vocab)
+            ctc_vocab.save(vocab_path)
+            print(
+                f"[CTC] Inherited CTC vocab ({len(ctc_vocab)} chars) from {init_vocab}",
+                flush=True,
+            )
         else:
             ctc_vocab = VietnameseCharCTCVocab.build_from_train_manifest(train_manifest)
             ctc_vocab.save(vocab_path)
@@ -229,6 +246,12 @@ def main() -> None:
 
     if args.resume_from_checkpoint is not None:
         trainer.load_checkpoint(args.resume_from_checkpoint)
+    elif args.init_from_checkpoint is not None:
+        model.load_adapter_and_head(args.init_from_checkpoint, map_location=trainer.device)
+        print(
+            f"[INIT] Initialized adapter & head weights from {args.init_from_checkpoint} (fresh optimizer/scheduler)",
+            flush=True,
+        )
 
     summary = trainer.train()
     print(

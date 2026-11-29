@@ -178,6 +178,7 @@ def main() -> None:
             feature_extractor=processor.feature_extractor,
             tokenizer=processor.tokenizer,
             ctc_vocab=None,
+            max_duration_sec=999.0,
             max_samples=args.max_samples,
         )
         vivos_loader = DataLoader(
@@ -210,6 +211,7 @@ def main() -> None:
                 feature_extractor=processor.feature_extractor,
                 tokenizer=processor.tokenizer,
                 ctc_vocab=None,
+                max_duration_sec=999.0,
                 max_samples=args.max_samples,
             )
         else:

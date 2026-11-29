@@ -152,7 +152,7 @@ def main() -> None:
         feature_extractor=processor.feature_extractor,
         tokenizer=processor.tokenizer,
         ctc_vocab=ctc_vocab,
-        max_duration_sec=float(data_cfg.get("max_duration_sec", 30.0)),
+        max_duration_sec=999.0,
         max_samples=int(data_cfg.get("max_val_samples", 0)),
     )
 
@@ -165,7 +165,7 @@ def main() -> None:
             feature_extractor=processor.feature_extractor,
             tokenizer=processor.tokenizer,
             ctc_vocab=ctc_vocab,
-            max_duration_sec=float(data_cfg.get("max_duration_sec", 30.0)),
+            max_duration_sec=999.0,
             max_samples=int(data_cfg.get("max_val_samples", 0)),
         )
     print(

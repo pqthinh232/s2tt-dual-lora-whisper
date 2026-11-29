@@ -19,6 +19,8 @@ import json
 import random
 import re
 import shutil
+import subprocess
+import sys
 import time
 import unicodedata
 from pathlib import Path
@@ -27,6 +29,10 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 from datasets import Audio, load_dataset
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 
 def normalize_vi_for_ctc(text: str) -> str:
@@ -100,7 +106,7 @@ def materialize_fleurs_split(
             audio_arr = librosa.resample(audio_arr, orig_sr=sr, target_sr=target_sr)
 
         dur = round(len(audio_arr) / float(target_sr), 3)
-        if dur > max_duration_sec or dur < 0.2:
+        if dur < 0.2 or (split == "train" and dur > max_duration_sec):
             dropped_long += 1
             continue
 
@@ -191,6 +197,36 @@ def main() -> None:
             f"FLEURS ID leakage detected! tr&val={len(overlap_tr_val)}, "
             f"tr&test={len(overlap_tr_te)}, val&test={len(overlap_val_te)}"
         )
+
+    # Auto-materialize VIVOS WAVs from HF Parquet mirror if missing in fresh Molab session
+    if not (args.vivos_audio_root / "train" / "waves").exists():
+        print(f"[VIVOS] Local WAVs missing at {args.vivos_audio_root}; materializing from HF Hub...", flush=True)
+        from prepare_vivos_mt import materialize_vivos_from_hf
+
+        args.vivos_audio_root.parent.mkdir(parents=True, exist_ok=True)
+        materialize_vivos_from_hf(args.vivos_audio_root.parent)
+
+    # Auto-fetch cleaned VIVOS silver manifests from Drive if missing locally
+    if not (args.vivos_manifest_dir / "train.jsonl").exists():
+        print(f"[VIVOS] Fetching vivos_hy_mt3_30b_clean from Google Drive into {args.vivos_manifest_dir}...", flush=True)
+        args.vivos_manifest_dir.mkdir(parents=True, exist_ok=True)
+        rclone_bin = shutil.which("rclone")
+        if rclone_bin:
+            subprocess.run(
+                [
+                    rclone_bin,
+                    "copy",
+                    "gdrive:S2TT_Data/vivos_hy_mt3_30b_clean",
+                    str(args.vivos_manifest_dir),
+                    "--transfers=8",
+                ],
+                check=False,
+            )
+        if not (args.vivos_manifest_dir / "train.jsonl").exists():
+            raise FileNotFoundError(
+                f"Missing {args.vivos_manifest_dir / 'train.jsonl'}! "
+                "Please ensure $HOME/env_rclone.sh is created and `source $HOME/env_rclone.sh && rclone lsd gdrive:` works."
+            )
 
     # Load cleaned VIVOS manifests and attach explicit audio_root for multi-source compatibility
     vivos_train_raw = read_jsonl(args.vivos_manifest_dir / "train.jsonl")

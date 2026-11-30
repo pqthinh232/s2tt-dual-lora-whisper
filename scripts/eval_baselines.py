@@ -114,19 +114,28 @@ def run_zero_shot_whisper(items: list[dict[str, Any]], batch_size: int, device: 
 
 @torch.inference_mode()
 def run_seamless_m4t(items: list[dict[str, Any]], batch_size: int, device: torch.device, dtype: torch.dtype) -> list[str]:
-    model_id = "facebook/seamless-m4t-v2-large"
-    try:
-        proc = AutoProcessor.from_pretrained(model_id, use_fast=False)
-    except Exception:
-        from transformers import (
-            SeamlessM4TFeatureExtractor,
-            SeamlessM4TProcessor,
-            SeamlessM4TTokenizer,
-        )
+    import shutil
+    from huggingface_hub import hf_hub_download
+    from transformers import SeamlessM4TFeatureExtractor, SeamlessM4TProcessor, SeamlessM4TTokenizer
 
-        fe = SeamlessM4TFeatureExtractor.from_pretrained(model_id)
-        tok = SeamlessM4TTokenizer.from_pretrained(model_id)
+    model_id = "facebook/seamless-m4t-v2-large"
+    fe = SeamlessM4TFeatureExtractor.from_pretrained(model_id)
+
+    # Work around transformers 5.x bug where basename "tokenizer.model" is misrouted to TikTokenConverter
+    spm_orig = hf_hub_download(model_id, "tokenizer.model")
+    spm_safe = Path("/tmp/seamless_m4t_spm.model")
+    shutil.copy2(spm_orig, spm_safe)
+
+    proc = None
+    sp_fallback = None
+    try:
+        tok = SeamlessM4TTokenizer.from_pretrained(model_id, vocab_file=str(spm_safe))
         proc = SeamlessM4TProcessor(feature_extractor=fe, tokenizer=tok)
+    except Exception:
+        import sentencepiece as spm
+
+        sp_fallback = spm.SentencePieceProcessor(model_file=str(spm_safe))
+
     try:
         model = SeamlessM4Tv2ForSpeechToText.from_pretrained(model_id, dtype=dtype).to(device).eval()
     except TypeError:
@@ -135,15 +144,19 @@ def run_seamless_m4t(items: list[dict[str, Any]], batch_size: int, device: torch
     preds: list[str] = []
     for i in range(0, len(items), batch_size):
         batch_audio = [x["audio"] for x in items[i : i + batch_size]]
-        try:
-            inp = proc(audio=batch_audio, sampling_rate=16000, return_tensors="pt").to(device)
-        except TypeError:
-            inp = proc(audios=batch_audio, sampling_rate=16000, return_tensors="pt").to(device)
+        inp = fe(batch_audio, sampling_rate=16000, return_tensors="pt").to(device)
         if "input_features" in inp:
             inp["input_features"] = inp["input_features"].to(dtype)
         with torch.amp.autocast(device_type=device.type, dtype=dtype, enabled=(device.type == "cuda")):
             ids = model.generate(**inp, tgt_lang="eng", num_beams=4, max_new_tokens=128)
-        preds.extend(t.strip() for t in proc.batch_decode(ids, skip_special_tokens=True))
+        if proc is not None:
+            preds.extend(t.strip() for t in proc.batch_decode(ids, skip_special_tokens=True))
+        else:
+            # Fairseq offset=1: 0=<pad>, 1=<unk>, 2=<s>, 3=</s>; spm valid piece IDs are [3..piece_size-1] -> shifted +1
+            max_id = sp_fallback.get_piece_size()
+            for seq in ids.tolist():
+                sp_ids = [int(t) - 1 for t in seq if 4 <= int(t) <= max_id]
+                preds.append(sp_fallback.decode(sp_ids).strip())
     return preds
 
 

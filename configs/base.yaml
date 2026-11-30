@@ -35,7 +35,7 @@ droppath:
   schedule: "linear"
 
 multitask:
-  ctc_weight: 0.30
+  ctc_weight: 0.10
   ctc_head_dropout: 0.10
   ctc_zero_infinity: true
   label_smoothing: 0.05
@@ -60,8 +60,8 @@ training:
   per_device_train_batch_size: 16
   gradient_accumulation_steps: 2
   per_device_eval_batch_size: 16
-  learning_rate: 8.0e-5
-  ctc_head_lr: 4.0e-4
+  learning_rate: 3.5e-5
+  ctc_head_lr: 2.0e-4
   weight_decay: 0.02
   warmup_ratio: 0.10
   lr_scheduler: "cosine"

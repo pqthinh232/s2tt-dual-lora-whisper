@@ -1,8 +1,8 @@
 inherits: "base.yaml"
 
 experiment:
-  run_id: "abl_uniform_r16_dp01_ctc03"
-  notes: "Ablation 1A (Uniform Small): r_enc=16, r_dec=16; same DropPath(0.1) & CTC(0.3)"
+  run_id: "abl_uniform_r16_dp01_ctc01"
+  notes: "Ablation 1A (Uniform Small): r_enc=16, r_dec=16; same DropPath(0.1) & CTC(0.1)"
 
 lora:
   encoder:
@@ -13,4 +13,4 @@ lora:
     alpha: 16
 
 backup:
-  rclone_dest: "gdrive:S2TT_Runs/abl_uniform_r16_dp01_ctc03"
+  rclone_dest: "gdrive:S2TT_Runs/hybrid_v3/abl_uniform_r16_dp01_ctc01"

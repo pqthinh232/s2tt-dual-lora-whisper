@@ -8,4 +8,4 @@ multitask:
   ctc_weight: 0.0
 
 backup:
-  rclone_dest: "gdrive:S2TT_Runs/abl_no_ctc_r16_r64_dp01"
+  rclone_dest: "gdrive:S2TT_Runs/hybrid_v3/abl_no_ctc_r16_r64_dp01"

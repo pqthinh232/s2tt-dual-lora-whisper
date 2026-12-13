@@ -1,0 +1,30 @@
+inherits: "base_stage1.yaml"
+
+experiment:
+  run_id: "exp_selective_v3_enc_low4_self4_specaug"
+  notes: "Stage-1 Batch 2 (Proposed v3): 4-Zone Selective LoRA (enc_low=4, enc_high=32, dec_cross=32, dec_self=4; 17.69M params) + SpecAugment"
+
+lora:
+  encoder_split_layer: 16
+  encoder_low:
+    r: 4
+    alpha: 8
+  encoder_high:
+    r: 32
+    alpha: 64
+  decoder_self_attn:
+    r: 4
+    alpha: 8
+  decoder_cross_attn:
+    r: 32
+    alpha: 64
+
+spec_augment:
+  enabled: true
+  mask_time_prob: 0.05
+  mask_time_length: 10
+  mask_feature_prob: 0.05
+  mask_feature_length: 10
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/stage1/exp_selective_v3_enc_low4_self4_specaug"

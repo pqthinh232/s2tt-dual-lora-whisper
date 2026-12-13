@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,61 @@ from transformers import WhisperForConditionalGeneration
 
 from s2tt.models.droppath import DropPathController, DropPathSpec
 from s2tt.models.dual_lora import DualLoraSpec, build_dual_lora_whisper, verify_dual_lora_ranks
+
+
+@dataclass(frozen=True)
+class SpecAugmentSpec:
+    enabled: bool = False
+    mask_time_prob: float = 0.05
+    mask_time_length: int = 10
+    mask_time_min_masks: int = 2
+    mask_feature_prob: float = 0.05
+    mask_feature_length: int = 10
+    mask_feature_min_masks: int = 0
+
+    @classmethod
+    def from_config(cls, cfg: dict[str, Any] | None) -> "SpecAugmentSpec":
+        if not cfg:
+            return cls(enabled=False)
+        return cls(
+            enabled=bool(cfg.get("enabled", False)),
+            mask_time_prob=float(cfg.get("mask_time_prob", 0.05)),
+            mask_time_length=int(cfg.get("mask_time_length", 10)),
+            mask_time_min_masks=int(cfg.get("mask_time_min_masks", 2)),
+            mask_feature_prob=float(cfg.get("mask_feature_prob", 0.05)),
+            mask_feature_length=int(cfg.get("mask_feature_length", 10)),
+            mask_feature_min_masks=int(cfg.get("mask_feature_min_masks", 0)),
+        )
+
+
+def configure_whisper_spec_augment(
+    whisper_model: nn.Module, spec: SpecAugmentSpec
+) -> None:
+    """Configure Whisper's native SpecAugment flags on all linked config objects."""
+    configs = []
+    for candidate in (
+        getattr(whisper_model, "config", None),
+        getattr(getattr(whisper_model, "model", None), "config", None),
+        getattr(getattr(whisper_model, "base_model", None), "config", None),
+        getattr(getattr(getattr(whisper_model, "base_model", None), "model", None), "config", None),
+        getattr(
+            getattr(getattr(getattr(whisper_model, "base_model", None), "model", None), "model", None),
+            "config",
+            None,
+        ),
+    ):
+        if candidate is not None and candidate not in configs:
+            configs.append(candidate)
+
+    for cfg in configs:
+        cfg.apply_spec_augment = bool(spec.enabled)
+        if spec.enabled:
+            cfg.mask_time_prob = float(spec.mask_time_prob)
+            cfg.mask_time_length = int(spec.mask_time_length)
+            cfg.mask_time_min_masks = int(spec.mask_time_min_masks)
+            cfg.mask_feature_prob = float(spec.mask_feature_prob)
+            cfg.mask_feature_length = int(spec.mask_feature_length)
+            cfg.mask_feature_min_masks = int(spec.mask_feature_min_masks)
 
 
 class WhisperDualLoraMultiTask(nn.Module):
@@ -38,11 +94,14 @@ class WhisperDualLoraMultiTask(nn.Module):
         ctc_head_dropout: float = 0.10,
         ctc_zero_infinity: bool = True,
         label_smoothing: float = 0.0,
+        spec_augment_spec: SpecAugmentSpec | None = None,
     ) -> None:
         super().__init__()
         self.whisper = peft_whisper
         self.lora_spec = lora_spec
         self.droppath_spec = droppath_spec
+        self.spec_augment_spec = spec_augment_spec or SpecAugmentSpec(enabled=False)
+        configure_whisper_spec_augment(self.whisper, self.spec_augment_spec)
         self.ctc_weight = float(ctc_weight)
         self.ctc_vocab_size = int(ctc_vocab_size)
         self.label_smoothing = float(label_smoothing)
@@ -82,7 +141,10 @@ class WhisperDualLoraMultiTask(nn.Module):
         ctc_head_dropout: float = 0.10,
         ctc_zero_infinity: bool = True,
         label_smoothing: float = 0.0,
+        spec_augment_spec: SpecAugmentSpec | None = None,
     ) -> "WhisperDualLoraMultiTask":
+        spec_aug = spec_augment_spec or SpecAugmentSpec(enabled=False)
+        configure_whisper_spec_augment(base_model, spec_aug)
         peft_whisper = build_dual_lora_whisper(base_model, lora_spec)
         return cls(
             peft_whisper=peft_whisper,
@@ -93,6 +155,7 @@ class WhisperDualLoraMultiTask(nn.Module):
             ctc_head_dropout=ctc_head_dropout,
             ctc_zero_infinity=ctc_zero_infinity,
             label_smoothing=label_smoothing,
+            spec_augment_spec=spec_aug,
         )
 
     def _compute_ce_loss(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
@@ -114,8 +177,14 @@ class WhisperDualLoraMultiTask(nn.Module):
         encoder_input_lengths: torch.Tensor | None = None,
         output_hidden_states: bool = False,
     ) -> dict[str, Any]:
+        # WhisperModel._mask_input_features mutates input_features in-place during SpecAugment
+        feats_in = (
+            input_features.clone()
+            if (self.training and self.spec_augment_spec.enabled)
+            else input_features
+        )
         outputs = self.whisper(
-            input_features=input_features,
+            input_features=feats_in,
             decoder_input_ids=decoder_input_ids,
             labels=labels,
             output_hidden_states=output_hidden_states,
@@ -196,6 +265,13 @@ class WhisperDualLoraMultiTask(nn.Module):
             "total_params": total_all,
             "total_trainable_pct": round(100.0 * total_trainable / max(1, total_all), 4),
             "droppath": self.droppath_controller.summary(),
+            "spec_augment": {
+                "enabled": self.spec_augment_spec.enabled,
+                "mask_time_prob": self.spec_augment_spec.mask_time_prob,
+                "mask_time_length": self.spec_augment_spec.mask_time_length,
+                "mask_feature_prob": self.spec_augment_spec.mask_feature_prob,
+                "mask_feature_length": self.spec_augment_spec.mask_feature_length,
+            },
         }
 
     def save_adapter_and_head(self, save_dir: Path) -> None:

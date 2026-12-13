@@ -1,0 +1,42 @@
+# Shared Stage-1 base config: Clean PEFT Ablation & Function-Aware Selective LoRA.
+# All Stage-1 runs enforce: ctc_weight=0.0, droppath.enabled=false, alpha=2*r,
+# and backup under dedicated `gdrive:S2TT_Runs/stage1/` namespace.
+
+inherits: "base.yaml"
+
+experiment:
+  run_id: "stage1_base"
+  seed: 42
+  notes: "Stage-1 Clean Base (CTC=0.0, DropPath=False, alpha=2*r)"
+
+lora:
+  bias: "none"
+  use_dora: false
+  encoder_split_layer: 16
+
+spec_augment:
+  enabled: false
+  mask_time_prob: 0.05
+  mask_time_length: 10
+  mask_feature_prob: 0.05
+  mask_feature_length: 10
+
+droppath:
+  enabled: false
+  drop_prob: 0.0
+
+multitask:
+  ctc_weight: 0.0
+  label_smoothing: 0.05
+
+training:
+  epochs: 4
+  per_device_train_batch_size: 16
+  gradient_accumulation_steps: 2
+  per_device_eval_batch_size: 16
+  learning_rate: 3.5e-5
+  encoder_lr: null
+  decoder_lr: null
+  weight_decay: 0.02
+  warmup_ratio: 0.10
+  lr_scheduler: "cosine"

@@ -1,0 +1,16 @@
+inherits: "base_stage1.yaml"
+
+experiment:
+  run_id: "clean_asym_r16_r64"
+  notes: "Stage-1 Batch 1 (Optional Pure Reference): Clean Decoder-Heavy r_enc=16, r_dec=64 (47.19M params, alpha=2r, CTC=0, DP=0)"
+
+lora:
+  encoder:
+    r: 16
+    alpha: 32
+  decoder:
+    r: 64
+    alpha: 128
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/stage1/clean_asym_r16_r64"

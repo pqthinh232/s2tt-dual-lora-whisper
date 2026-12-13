@@ -25,7 +25,7 @@ from s2tt.data.vivos_dataset import (
 )
 from s2tt.models.droppath import DropPathSpec
 from s2tt.models.dual_lora import DualLoraSpec
-from s2tt.models.whisper_multitask import WhisperDualLoraMultiTask
+from s2tt.models.whisper_multitask import SpecAugmentSpec, WhisperDualLoraMultiTask
 from s2tt.training.trainer import DualLoraTrainer, set_global_seed
 
 
@@ -134,6 +134,7 @@ def main() -> None:
 
     lora_spec = DualLoraSpec.from_config(cfg["lora"])
     droppath_spec = DropPathSpec.from_config(cfg.get("droppath"))
+    spec_augment_spec = SpecAugmentSpec.from_config(cfg.get("spec_augment"))
     mt_cfg = cfg.get("multitask", {})
 
     model = WhisperDualLoraMultiTask.from_base_model(
@@ -145,10 +146,23 @@ def main() -> None:
         ctc_head_dropout=float(mt_cfg.get("ctc_head_dropout", 0.10)),
         ctc_zero_infinity=bool(mt_cfg.get("ctc_zero_infinity", True)),
         label_smoothing=float(mt_cfg.get("label_smoothing", 0.0)),
+        spec_augment_spec=spec_augment_spec,
     )
 
     param_summary = model.parameter_summary()
-    print("[MODEL] Parameter & Dual-LoRA Verification Summary:", flush=True)
+    print("[MODEL] Parameter & 4-Zone LoRA/DoRA Verification Summary:", flush=True)
+    for zname, zinfo in param_summary.get("zones", {}).items():
+        print(
+            f"  - {zname:20s}: r={zinfo['r']:2d} | alpha={zinfo['alpha']:3d} | "
+            f"modules={zinfo['lora_modules']:3d} | params={zinfo['trainable_params']:,}",
+            flush=True,
+        )
+    print(
+        f"  - TOTAL TRAINABLE     : {param_summary['total_trainable_params']:,} / "
+        f"{param_summary['total_params']:,} ({param_summary['total_trainable_pct']:.4f}%) | "
+        f"use_dora={param_summary['use_dora']} | spec_augment={param_summary['spec_augment']['enabled']}",
+        flush=True,
+    )
     print(json.dumps(param_summary, indent=2), flush=True)
     (args.output_dir / "model_summary.json").write_text(
         json.dumps(param_summary, indent=2) + "\n", encoding="utf-8"

@@ -1,0 +1,16 @@
+inherits: "base_stage1.yaml"
+
+experiment:
+  run_id: "clean_uniform_r48"
+  notes: "Stage-1 Batch 1: Clean Uniform Param-Matched r_enc=48, r_dec=48 (47.19M params, alpha=2r, CTC=0, DP=0)"
+
+lora:
+  encoder:
+    r: 48
+    alpha: 96
+  decoder:
+    r: 48
+    alpha: 96
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/stage1/clean_uniform_r48"

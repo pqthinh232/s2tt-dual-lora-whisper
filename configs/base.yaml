@@ -27,6 +27,14 @@ lora:
     include_cross_attn: true
     include_ffn: false
   bias: "none"
+  use_dora: false
+
+spec_augment:
+  enabled: false
+  mask_time_prob: 0.05
+  mask_time_length: 10
+  mask_feature_prob: 0.05
+  mask_feature_length: 10
 
 droppath:
   enabled: true
@@ -61,6 +69,8 @@ training:
   gradient_accumulation_steps: 2
   per_device_eval_batch_size: 16
   learning_rate: 3.5e-5
+  encoder_lr: null
+  decoder_lr: null
   ctc_head_lr: 2.0e-4
   weight_decay: 0.02
   warmup_ratio: 0.10

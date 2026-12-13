@@ -1,0 +1,16 @@
+inherits: "base_stage1.yaml"
+
+experiment:
+  run_id: "clean_asym_r32_r8"
+  notes: "Stage-1 Batch 1: Clean Compact Encoder-Heavy r_enc=32, r_dec=8 (15.73M params, exact match to r16/r16, alpha=2r, CTC=0, DP=0)"
+
+lora:
+  encoder:
+    r: 32
+    alpha: 64
+  decoder:
+    r: 8
+    alpha: 16
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/stage1/clean_asym_r32_r8"

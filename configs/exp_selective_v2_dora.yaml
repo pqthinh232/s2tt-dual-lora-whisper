@@ -1,0 +1,11 @@
+inherits: "exp_selective_v2_low_self_specaug.yaml"
+
+experiment:
+  run_id: "exp_selective_v2_dora"
+  notes: "Stage-1 Batch 3 (Algorithmic Refinement): Selective v2 + Weight-Decomposed LoRA (DoRA)"
+
+lora:
+  use_dora: true
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/stage1/exp_selective_v2_dora"

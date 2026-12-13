@@ -45,7 +45,13 @@ def parse_args() -> argparse.Namespace:
         help="Benchmarks to evaluate.",
     )
     parser.add_argument("--batch_size", type=int, default=16)
-    parser.add_argument("--merge_before_eval", action="store_true", help="Export clean merged model before eval.")
+    parser.add_argument(
+        "--merge_before_eval",
+        "--merge_lora",
+        dest="merge_before_eval",
+        action="store_true",
+        help="Export clean merged model before eval.",
+    )
     parser.add_argument("--compute_comet", action="store_true", help="Also compute COMET (requires unbabel-comet).")
     parser.add_argument("--max_samples", type=int, default=0, help="Optional cap for quick debug.")
     return parser.parse_args()
@@ -159,6 +165,7 @@ def main() -> None:
     )
     wrapper.load_adapter_and_head(args.checkpoint_dir, map_location="cpu")
 
+    param_summary = wrapper.parameter_summary()
     eval_model: torch.nn.Module = (
         wrapper.export_inference_model() if args.merge_before_eval else wrapper
     )
@@ -168,6 +175,9 @@ def main() -> None:
         "run_id": cfg["experiment"]["run_id"],
         "checkpoint_dir": str(args.checkpoint_dir),
         "merged_for_eval": args.merge_before_eval,
+        "trainable_params": param_summary["total_trainable_params"],
+        "trainable_pct": param_summary["total_trainable_pct"],
+        "zones": param_summary.get("zones", {}),
     }
 
     if "vivos_test" in args.eval_sets:

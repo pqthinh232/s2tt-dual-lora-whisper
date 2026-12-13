@@ -21,8 +21,9 @@ from s2tt.data.ctc_vocab import VietnameseCharCTCVocab
 from s2tt.data.vivos_dataset import WhisperMultiTaskCollator
 from s2tt.models.droppath import DropPathSpec, apply_drop_path
 from s2tt.models.dual_lora import DualLoraSpec, verify_dual_lora_ranks
-from s2tt.models.whisper_multitask import WhisperDualLoraMultiTask
+from s2tt.models.whisper_multitask import SpecAugmentSpec, WhisperDualLoraMultiTask
 from s2tt.training.metrics import compute_repetition_metrics, compute_s2tt_metrics
+from s2tt.training.trainer import DualLoraTrainer
 
 
 def make_tiny_whisper(num_layers: int = 4, d_model: int = 64) -> WhisperForConditionalGeneration:
@@ -439,6 +440,267 @@ class TestDualLoraWhisper(unittest.TestCase):
             ["The number of people in St. Peter's Square was too large."],
         )
         self.assertGreater(m_partial["chrf"], m_partial["chrfpp"])
+
+    def test_four_zone_selective_lora_ranks(self) -> None:
+        base = make_tiny_whisper(num_layers=4, d_model=64)
+        spec = DualLoraSpec(
+            encoder_split_layer=2,
+            enc_low_r=0,
+            enc_low_alpha=0,
+            enc_high_r=32,
+            enc_high_alpha=64,
+            dec_cross_r=32,
+            dec_cross_alpha=64,
+            dec_self_r=4,
+            dec_self_alpha=8,
+        )
+        wrapper = WhisperDualLoraMultiTask.from_base_model(
+            base_model=base,
+            lora_spec=spec,
+            droppath_spec=DropPathSpec(enabled=False, drop_prob=0.0),
+            ctc_vocab_size=0,
+            ctc_weight=0.0,
+        )
+        stats = verify_dual_lora_ranks(wrapper.whisper, spec)
+        zones = stats["zones"]
+
+        # Mini-Whisper: 4 enc layers split at 2 -> low=2*4=8 (frozen), high=2*4=8; dec: 4*4=16 self, 4*4=16 cross
+        self.assertEqual(zones["encoder_low"]["lora_modules"], 0)
+        self.assertEqual(zones["encoder_low"]["trainable_params"], 0)
+        self.assertEqual(zones["encoder_high"]["lora_modules"], 8)
+        self.assertEqual(zones["decoder_cross_attn"]["lora_modules"], 16)
+        self.assertEqual(zones["decoder_self_attn"]["lora_modules"], 16)
+
+        # Exact parameter formula: 2 * d_model * r per square (64x64) Linear projection
+        exp_enc_high = 8 * (2 * 64 * 32)
+        exp_dec_cross = 16 * (2 * 64 * 32)
+        exp_dec_self = 16 * (2 * 64 * 4)
+        self.assertEqual(zones["encoder_high"]["trainable_params"], exp_enc_high)
+        self.assertEqual(zones["decoder_cross_attn"]["trainable_params"], exp_dec_cross)
+        self.assertEqual(zones["decoder_self_attn"]["trainable_params"], exp_dec_self)
+        self.assertEqual(
+            stats["total_lora_trainable_params"],
+            exp_enc_high + exp_dec_cross + exp_dec_self,
+        )
+
+        # Double-check layers 0 and 1 in encoder have zero trainable params
+        for name, param in wrapper.whisper.named_parameters():
+            if ".encoder.layers.0." in name or ".encoder.layers.1." in name:
+                self.assertFalse(param.requires_grad, f"encoder_low param must be frozen: {name}")
+
+    def test_spec_augment_train_vs_eval(self) -> None:
+        base = make_tiny_whisper(num_layers=4, d_model=64)
+        spec = DualLoraSpec(
+            encoder_split_layer=2,
+            enc_low_r=0,
+            enc_low_alpha=0,
+            enc_high_r=8,
+            enc_high_alpha=16,
+            dec_cross_r=8,
+            dec_cross_alpha=16,
+            dec_self_r=4,
+            dec_self_alpha=8,
+        )
+        spec_aug = SpecAugmentSpec(
+            enabled=True,
+            mask_time_prob=0.30,
+            mask_time_length=4,
+            mask_time_min_masks=2,
+            mask_feature_prob=0.30,
+            mask_feature_length=4,
+            mask_feature_min_masks=1,
+        )
+        wrapper = WhisperDualLoraMultiTask.from_base_model(
+            base_model=base,
+            lora_spec=spec,
+            droppath_spec=DropPathSpec(enabled=False, drop_prob=0.0),
+            ctc_vocab_size=0,
+            ctc_weight=0.0,
+            spec_augment_spec=spec_aug,
+        )
+        torch.manual_seed(7)
+        feats = torch.randn(2, 16, 100)
+        dec_in = torch.tensor([[1, 10, 11], [1, 12, 13]], dtype=torch.long)
+
+        # In train(), two forwards on the exact same input must differ due to random SpecAugment masks
+        wrapper.train()
+        out_tr1 = wrapper(input_features=feats, decoder_input_ids=dec_in)["encoder_last_hidden_state"].detach()
+        out_tr2 = wrapper(input_features=feats, decoder_input_ids=dec_in)["encoder_last_hidden_state"].detach()
+        train_diff = float((out_tr1 - out_tr2).abs().max().item())
+        self.assertGreater(train_diff, 1e-4, "SpecAugment in train() must produce stochastic encoder outputs")
+
+        # In eval(), SpecAugment must be completely off -> deterministic identical outputs
+        wrapper.eval()
+        with torch.inference_mode():
+            out_ev1 = wrapper(input_features=feats, decoder_input_ids=dec_in)["encoder_last_hidden_state"]
+            out_ev2 = wrapper(input_features=feats, decoder_input_ids=dec_in)["encoder_last_hidden_state"]
+        eval_diff = float((out_ev1 - out_ev2).abs().max().item())
+        self.assertEqual(eval_diff, 0.0, "SpecAugment must be disabled in eval()")
+
+    def test_dora_and_merge_equivalence(self) -> None:
+        base = make_tiny_whisper(num_layers=4, d_model=64)
+        spec = DualLoraSpec(
+            encoder_split_layer=2,
+            enc_low_r=0,
+            enc_low_alpha=0,
+            enc_high_r=16,
+            enc_high_alpha=32,
+            dec_cross_r=16,
+            dec_cross_alpha=32,
+            dec_self_r=4,
+            dec_self_alpha=8,
+            use_dora=True,
+        )
+        wrapper = WhisperDualLoraMultiTask.from_base_model(
+            base_model=base,
+            lora_spec=spec,
+            droppath_spec=DropPathSpec(enabled=False, drop_prob=0.0),
+            ctc_vocab_size=0,
+            ctc_weight=0.0,
+        )
+        init_nonzero_lora_b(wrapper.whisper, std=0.05)
+
+        torch.manual_seed(11)
+        feats = torch.randn(2, 16, 100)
+        dec_in = torch.tensor([[1, 5, 6, 7], [1, 8, 9, 10]], dtype=torch.long)
+        labels = torch.tensor([[5, 6, 7, 2], [8, 9, 10, 2]], dtype=torch.long)
+
+        # Verify forward + backward work cleanly with DoRA (including magnitude vectors)
+        wrapper.train()
+        out = wrapper(input_features=feats, decoder_input_ids=dec_in, labels=labels)
+        self.assertTrue(torch.isfinite(out["loss"]))
+        out["loss"].backward()
+
+        has_dora_mag_grad = any(
+            "lora_magnitude_vector" in n and p.grad is not None and torch.isfinite(p.grad).all()
+            for n, p in wrapper.whisper.named_parameters()
+            if p.requires_grad
+        )
+        self.assertTrue(has_dora_mag_grad, "Expected finite gradients on DoRA lora_magnitude_vector")
+
+        # Verify eval equivalence before vs after merge_and_unload() in FP32 (< 1e-4)
+        wrapper.eval()
+        with torch.inference_mode():
+            logits_peft = wrapper(input_features=feats, decoder_input_ids=dec_in)["logits"]
+        merged = wrapper.export_inference_model()
+        merged.eval()
+        with torch.inference_mode():
+            logits_merged = merged(input_features=feats, decoder_input_ids=dec_in).logits
+
+        max_diff = float((logits_peft - logits_merged).abs().max().item())
+        self.assertLess(max_diff, 1e-4, f"DoRA merge_and_unload drift too large: {max_diff}")
+
+    def test_differential_lr_param_groups(self) -> None:
+        base = make_tiny_whisper(num_layers=4, d_model=64)
+        spec = DualLoraSpec(
+            encoder_split_layer=2,
+            enc_low_r=0,
+            enc_low_alpha=0,
+            enc_high_r=8,
+            enc_high_alpha=16,
+            dec_cross_r=8,
+            dec_cross_alpha=16,
+            dec_self_r=4,
+            dec_self_alpha=8,
+        )
+        wrapper = WhisperDualLoraMultiTask.from_base_model(
+            base_model=base,
+            lora_spec=spec,
+            droppath_spec=DropPathSpec(enabled=False, drop_prob=0.0),
+            ctc_vocab_size=0,
+            ctc_weight=0.0,
+        )
+        dummy_loader = [1]  # Only len() is used during DualLoraTrainer.__init__
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Case 1: Explicit differential LR (encoder_lr=1e-4, decoder_lr=5e-5)
+            cfg_diff = {
+                "model": {"dtype": "float32"},
+                "training": {
+                    "epochs": 1,
+                    "learning_rate": 3.5e-5,
+                    "encoder_lr": 1.0e-4,
+                    "decoder_lr": 5.0e-5,
+                    "weight_decay": 0.02,
+                    "warmup_ratio": 0.0,
+                },
+            }
+            trainer_diff = DualLoraTrainer(
+                model=wrapper,
+                processor=None,
+                train_loader=dummy_loader,  # type: ignore[arg-type]
+                val_loader=dummy_loader,  # type: ignore[arg-type]
+                cfg=cfg_diff,
+                output_dir=Path(tmp) / "diff",
+                device=torch.device("cpu"),
+            )
+            lr_by_group = {g["name"]: g["lr"] for g in trainer_diff.optimizer.param_groups}
+            self.assertAlmostEqual(lr_by_group["encoder"], 1.0e-4)
+            self.assertAlmostEqual(lr_by_group["decoder"], 5.0e-5)
+
+            # Case 2: encoder_lr=None, decoder_lr=None -> fall back cleanly to learning_rate
+            cfg_shared = {
+                "model": {"dtype": "float32"},
+                "training": {
+                    "epochs": 1,
+                    "learning_rate": 3.5e-5,
+                    "encoder_lr": None,
+                    "decoder_lr": None,
+                    "weight_decay": 0.02,
+                    "warmup_ratio": 0.0,
+                },
+            }
+            trainer_shared = DualLoraTrainer(
+                model=wrapper,
+                processor=None,
+                train_loader=dummy_loader,  # type: ignore[arg-type]
+                val_loader=dummy_loader,  # type: ignore[arg-type]
+                cfg=cfg_shared,
+                output_dir=Path(tmp) / "shared",
+                device=torch.device("cpu"),
+            )
+            lr_shared = {g["name"]: g["lr"] for g in trainer_shared.optimizer.param_groups}
+            self.assertAlmostEqual(lr_shared["encoder"], 3.5e-5)
+            self.assertAlmostEqual(lr_shared["decoder"], 3.5e-5)
+
+    def test_stage1_yaml_configs_clean_and_valid(self) -> None:
+        cfg_dir = REPO_ROOT / "configs"
+        stage1_files = [
+            "clean_uniform_r16.yaml",
+            "clean_uniform_r48.yaml",
+            "clean_reverse_r64_r16.yaml",
+            "clean_asym_r32_r8.yaml",
+            "clean_asym_r16_r64.yaml",
+            "exp_selective_v1_freeze_self_specaug.yaml",
+            "exp_selective_v2_low_self_specaug.yaml",
+            "exp_selective_v3_enc_low4_self4_specaug.yaml",
+            "abl_selective_v2_no_specaug.yaml",
+            "exp_selective_v2_dora.yaml",
+            "exp_selective_v2_difflr.yaml",
+        ]
+        seen_run_ids: set[str] = set()
+        seen_dests: set[str] = set()
+        for fname in stage1_files:
+            c = load_config(cfg_dir / fname)
+            rid = c["experiment"]["run_id"]
+            dest = c["backup"]["rclone_dest"]
+            self.assertNotIn(rid, seen_run_ids, f"Duplicate run_id: {rid}")
+            self.assertNotIn(dest, seen_dests, f"Duplicate rclone_dest: {dest}")
+            seen_run_ids.add(rid)
+            seen_dests.add(dest)
+
+            self.assertAlmostEqual(c["multitask"]["ctc_weight"], 0.0, msg=f"{fname} must disable CTC")
+            self.assertFalse(c["droppath"]["enabled"], f"{fname} must disable DropPath")
+            spec = DualLoraSpec.from_config(c["lora"])
+            for zname, (zr, za) in spec.resolved_zones().items():
+                self.assertEqual(za, 2 * zr, f"{fname} zone {zname}: expected alpha=2*r, got {za} vs {zr}")
+
+        self.assertTrue(load_config(cfg_dir / "exp_selective_v2_dora.yaml")["lora"]["use_dora"])
+        c_diff = load_config(cfg_dir / "exp_selective_v2_difflr.yaml")
+        self.assertAlmostEqual(c_diff["training"]["encoder_lr"], 1.0e-4)
+        self.assertAlmostEqual(c_diff["training"]["decoder_lr"], 5.0e-5)
+        self.assertFalse(load_config(cfg_dir / "abl_selective_v2_no_specaug.yaml")["spec_augment"]["enabled"])
+        self.assertTrue(load_config(cfg_dir / "exp_selective_v2_low_self_specaug.yaml")["spec_augment"]["enabled"])
 
 
 if __name__ == "__main__":

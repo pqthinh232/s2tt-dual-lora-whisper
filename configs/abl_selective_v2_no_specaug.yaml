@@ -1,0 +1,11 @@
+inherits: "exp_selective_v2_low_self_specaug.yaml"
+
+experiment:
+  run_id: "abl_selective_v2_no_specaug"
+  notes: "Stage-1 Batch 2 (Ablation): Identical to selective v2 but SpecAugment disabled"
+
+spec_augment:
+  enabled: false
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/stage1/abl_selective_v2_no_specaug"

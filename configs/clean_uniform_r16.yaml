@@ -1,0 +1,16 @@
+inherits: "base_stage1.yaml"
+
+experiment:
+  run_id: "clean_uniform_r16"
+  notes: "Stage-1 Batch 1: Clean Uniform Small r_enc=16, r_dec=16 (15.73M params, alpha=2r, CTC=0, DP=0)"
+
+lora:
+  encoder:
+    r: 16
+    alpha: 32
+  decoder:
+    r: 16
+    alpha: 32
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/stage1/clean_uniform_r16"

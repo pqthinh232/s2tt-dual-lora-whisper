@@ -23,6 +23,7 @@ from s2tt.analysis.info_dynamics import (
 )
 from s2tt.config import load_config
 from s2tt.data.fleurs_dataset import FleursViEnDataset, collate_eval_batch
+from s2tt.data.vivos_dataset import VivosS2TTDataset
 from s2tt.models.droppath import DropPathSpec
 from s2tt.models.dual_lora import DualLoraSpec
 from s2tt.models.whisper_multitask import WhisperDualLoraMultiTask
@@ -53,11 +54,26 @@ def main() -> None:
     model_name = str(cfg["model"]["pretrained_name"])
     processor = WhisperProcessor.from_pretrained(model_name)
 
-    fleurs_ds = FleursViEnDataset(
-        feature_extractor=processor.feature_extractor,
-        split="test",
-        max_samples=args.max_samples,
+    data_cfg = cfg.get("data", {})
+    fleurs_manifest = Path(data_cfg.get("manifest_dir", "")) / data_cfg.get(
+        "fleurs_test_manifest", "fleurs_test.jsonl"
     )
+    if fleurs_manifest.exists():
+        fleurs_ds: torch.utils.data.Dataset = VivosS2TTDataset(
+            manifest_path=fleurs_manifest,
+            audio_root=Path(data_cfg.get("fleurs_audio_root", data_cfg.get("vivos_audio_root", "."))),
+            feature_extractor=processor.feature_extractor,
+            tokenizer=processor.tokenizer,
+            ctc_vocab=None,
+            max_duration_sec=999.0,
+            max_samples=args.max_samples,
+        )
+    else:
+        fleurs_ds = FleursViEnDataset(
+            feature_extractor=processor.feature_extractor,
+            split="test",
+            max_samples=args.max_samples,
+        )
     loader = DataLoader(fleurs_ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate_eval_batch)
 
     # 1. Extract frozen Whisper-large-v3 baseline representations

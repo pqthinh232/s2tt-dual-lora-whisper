@@ -152,9 +152,12 @@ class DualLoraTrainer:
 
     def _build_optimizer(self, train_cfg: dict[str, Any]) -> torch.optim.Optimizer:
         base_lr = float(train_cfg["learning_rate"])
-        enc_lr = float(train_cfg.get("encoder_lr", base_lr))
-        dec_lr = float(train_cfg.get("decoder_lr", base_lr))
-        ctc_lr = float(train_cfg.get("ctc_head_lr", base_lr * 5.0))
+        raw_enc_lr = train_cfg.get("encoder_lr")
+        raw_dec_lr = train_cfg.get("decoder_lr")
+        raw_ctc_lr = train_cfg.get("ctc_head_lr")
+        enc_lr = base_lr if raw_enc_lr is None else float(raw_enc_lr)
+        dec_lr = base_lr if raw_dec_lr is None else float(raw_dec_lr)
+        ctc_lr = (base_lr * 5.0) if raw_ctc_lr is None else float(raw_ctc_lr)
         wd = float(train_cfg.get("weight_decay", 0.01))
 
         enc_params, dec_params, ctc_params, other_params = [], [], [], []
@@ -172,14 +175,19 @@ class DualLoraTrainer:
 
         param_groups = []
         if enc_params:
-            param_groups.append({"params": enc_params, "lr": enc_lr, "weight_decay": wd, "name": "encoder_lora"})
+            param_groups.append({"params": enc_params, "lr": enc_lr, "weight_decay": wd, "name": "encoder"})
         if dec_params:
-            param_groups.append({"params": dec_params, "lr": dec_lr, "weight_decay": wd, "name": "decoder_lora"})
+            param_groups.append({"params": dec_params, "lr": dec_lr, "weight_decay": wd, "name": "decoder"})
         if ctc_params:
             param_groups.append({"params": ctc_params, "lr": ctc_lr, "weight_decay": 0.0, "name": "ctc_head"})
         if other_params:
             param_groups.append({"params": other_params, "lr": base_lr, "weight_decay": wd, "name": "other"})
 
+        group_desc = ", ".join(
+            f"{g['name']}={g['lr']:.2e} ({sum(p.numel() for p in g['params']):,} params)"
+            for g in param_groups
+        )
+        print(f"[OPTIMIZER] AdamW groups: {group_desc}", flush=True)
         return torch.optim.AdamW(param_groups)
 
     def save_checkpoint(self, tag: str, epoch: int, extra_metrics: dict[str, Any] | None = None) -> Path:
@@ -425,7 +433,10 @@ class DualLoraTrainer:
                     self.global_step += 1
 
                     if self.global_step % log_interval == 0 or self.global_step == 1:
-                        lr_now = self.optimizer.param_groups[0]["lr"]
+                        lr_desc = ", ".join(
+                            f"{g.get('name', 'g')}={g['lr']:.2e}"
+                            for g in self.optimizer.param_groups
+                        )
                         vram_gb = (
                             torch.cuda.max_memory_allocated() / (1024**3)
                             if self.device.type == "cuda"
@@ -434,7 +445,7 @@ class DualLoraTrainer:
                         print(
                             f"[PROGRESS] ep={epoch} step={self.global_step}/{self.total_optimizer_steps} | "
                             f"loss={running_loss / micro_steps:.4f} (ce={running_ce / micro_steps:.4f}, "
-                            f"ctc={running_ctc / micro_steps:.4f}) | lr={lr_now:.2e} | peak_vram={vram_gb:.2f} GiB",
+                            f"ctc={running_ctc / micro_steps:.4f}) | lr=[{lr_desc}] | peak_vram={vram_gb:.2f} GiB",
                             flush=True,
                         )
 

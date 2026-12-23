@@ -1033,6 +1033,26 @@ class TestDualLoraWhisper(unittest.TestCase):
             self.assertGreater(zs_fleurs["delta_bleu_anchor_minus_sys"], 50.0)
             self.assertTrue(out_json.exists() and out_md.exists())
 
+        # Verify transformers 5.x COMET 2-tuple -> 3-tuple compatibility shim
+        class _DummyBackbone:
+            def forward(self, *args, **kwargs):
+                return (torch.zeros(2, 4, 8), (torch.zeros(2, 4, 8), torch.ones(2, 4, 8)))
+
+        class _DummyEnc:
+            def __init__(self) -> None:
+                self.model = _DummyBackbone()
+
+        class _DummyComet:
+            def __init__(self) -> None:
+                self.encoder = _DummyEnc()
+
+        dummy = _DummyComet()
+        sig_script._patch_comet_encoder_for_transformers5(dummy)
+        last_h, pooled, all_layers = dummy.encoder.model.forward(output_hidden_states=True, return_dict=False)
+        self.assertEqual(tuple(last_h.shape), (2, 4, 8))
+        self.assertIsNone(pooled)
+        self.assertEqual(len(all_layers), 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

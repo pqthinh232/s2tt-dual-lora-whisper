@@ -157,6 +157,29 @@ def load_preds_by_id(pred_path: Path) -> dict[str, str]:
     return out
 
 
+def _patch_comet_encoder_for_transformers5(comet_model: Any) -> None:
+    """
+    Fix `unbabel-comet` compatibility with `transformers>=5.0`:
+    `XLMRobertaModel(add_pooling_layer=False, return_dict=False, output_hidden_states=True)`
+    returns a 2-tuple `(last_hidden_state, hidden_states)` in transformers 5.x, whereas
+    `comet/encoders/xlmr.py` unpacks 3 values: `last_hidden_states, _, all_layers = self.model(...)`.
+    """
+    enc = getattr(comet_model, "encoder", None)
+    hf_backbone = getattr(enc, "model", None)
+    if hf_backbone is None:
+        return
+
+    orig_forward = hf_backbone.forward
+
+    def _compat_forward(*args: Any, **kwargs: Any) -> Any:
+        out = orig_forward(*args, **kwargs)
+        if isinstance(out, tuple) and len(out) == 2 and isinstance(out[1], tuple):
+            return (out[0], None, out[1])
+        return out
+
+    hf_backbone.forward = _compat_forward
+
+
 class CometScorer:
     """Loads `Unbabel/wmt22-comet-da` once and scores multiple runs efficiently."""
 
@@ -167,6 +190,8 @@ class CometScorer:
         self.model_name = model_name
         self.batch_size = batch_size
         self.gpus = 1 if torch.cuda.is_available() else 0
+        if self.gpus > 0 and hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
         print(f"[COMET] Loading {model_name} (gpus={self.gpus}, batch_size={batch_size}) ...", flush=True)
         ckpt_path = download_model(model_name)
         try:
@@ -186,6 +211,7 @@ class CometScorer:
                 self.model = load_from_checkpoint(ckpt_path)
             finally:
                 torch.load = orig_load  # type: ignore[assignment]
+        _patch_comet_encoder_for_transformers5(self.model)
         self.model.eval()
 
     def score(self, sources: list[str], predictions: list[str], references: list[str]) -> tuple[float, list[float]]:
@@ -195,6 +221,7 @@ class CometScorer:
                 data,
                 batch_size=self.batch_size,
                 gpus=self.gpus,
+                num_workers=0,
                 progress_bar=False,
             )
         except TypeError:

@@ -169,7 +169,23 @@ class CometScorer:
         self.gpus = 1 if torch.cuda.is_available() else 0
         print(f"[COMET] Loading {model_name} (gpus={self.gpus}, batch_size={batch_size}) ...", flush=True)
         ckpt_path = download_model(model_name)
-        self.model = load_from_checkpoint(ckpt_path)
+        try:
+            self.model = load_from_checkpoint(ckpt_path)
+        except Exception as exc:
+            if "weights_only" not in str(exc) and "WeightsUnpickler" not in str(exc):
+                raise
+            # PyTorch 2.6+ defaults torch.load(weights_only=True); allow trusted HF COMET checkpoint loading
+            orig_load = torch.load
+
+            def _compat_load(*args: Any, **kwargs: Any) -> Any:
+                kwargs.setdefault("weights_only", False)
+                return orig_load(*args, **kwargs)
+
+            torch.load = _compat_load  # type: ignore[assignment]
+            try:
+                self.model = load_from_checkpoint(ckpt_path)
+            finally:
+                torch.load = orig_load  # type: ignore[assignment]
         self.model.eval()
 
     def score(self, sources: list[str], predictions: list[str], references: list[str]) -> tuple[float, list[float]]:

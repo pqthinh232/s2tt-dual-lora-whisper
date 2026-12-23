@@ -66,21 +66,19 @@ mkdir -p "${REPO_DIR}/logs" "${REPO_DIR}/checkpoints" "${STAGE1_OUT}" "${DYNAMIC
 
 echo "=== [PHASE 0/4] Native GPU PyTorch Verification, Dependencies & Data Hydration ==="
 TORCH_VER_BEFORE="$("${PY_BIN}" -c 'import importlib.metadata, torch; assert torch.cuda.is_available(), "CUDA GPU required!"; print(importlib.metadata.version("torch"))')"
-echo "[ENV] PY_BIN=${PY_BIN} | Native PyTorch=${TORCH_VER_BEFORE}"
-printf "torch==%s\n" "${TORCH_VER_BEFORE}" > /tmp/pip_torch_constraint.txt
+NUMPY_VER_BEFORE="$("${PY_BIN}" -c 'import importlib.metadata; print(importlib.metadata.version("numpy"))')"
+echo "[ENV] PY_BIN=${PY_BIN} | Native PyTorch=${TORCH_VER_BEFORE} | Native NumPy=${NUMPY_VER_BEFORE}"
+printf "torch==%s\nnumpy==%s\n" "${TORCH_VER_BEFORE}" "${NUMPY_VER_BEFORE}" > /tmp/pip_native_constraints.txt
 
-"${PY_BIN}" -m pip install -q --upgrade-strategy only-if-needed -c /tmp/pip_torch_constraint.txt sentencepiece protobuf
+"${PY_BIN}" -m pip install -q --upgrade-strategy only-if-needed -c /tmp/pip_native_constraints.txt sentencepiece protobuf
 
 if ! "${PY_BIN}" -c "import comet" >/dev/null 2>&1; then
-    echo "[DEPS] Installing unbabel-comet without overwriting native PyTorch (${TORCH_VER_BEFORE}) ..."
-    "${PY_BIN}" -m pip install -q --upgrade-strategy only-if-needed -c /tmp/pip_torch_constraint.txt unbabel-comet || {
-        echo "[DEPS] Fallback: installing unbabel-comet dependencies + --no-deps ..."
-        "${PY_BIN}" -m pip install -q --upgrade-strategy only-if-needed \
-            "pytorch-lightning>=2.0.0" "lightning>=2.0.0" "torchmetrics>=0.10.0" "jsonargparse[signatures]>=3.13.1" "entmax>=1.3" "scipy>=1.5.4"
-        "${PY_BIN}" -m pip install -q --no-deps unbabel-comet
-    }
+    echo "[DEPS] Installing unbabel-comet (--no-deps, preserving native PyTorch ${TORCH_VER_BEFORE} & NumPy ${NUMPY_VER_BEFORE}) ..."
+    "${PY_BIN}" -m pip install -q --upgrade-strategy only-if-needed -c /tmp/pip_native_constraints.txt \
+        "pytorch-lightning>=2.2.0" "torchmetrics>=0.10.0" "jsonargparse[signatures]>=3.13.1" "entmax>=1.3" "scipy>=1.11.0"
+    "${PY_BIN}" -m pip install -q --no-deps unbabel-comet
 fi
-"${PY_BIN}" -c 'import importlib.metadata, torch, comet; assert torch.cuda.is_available(), "CUDA lost after pip!"; print("[DEPS_OK] torch=", importlib.metadata.version("torch"), "| CUDA=True | unbabel-comet=OK")'
+"${PY_BIN}" -c 'import importlib.metadata, torch, numpy, comet; assert torch.cuda.is_available(), "CUDA lost after pip!"; print("[DEPS_OK] torch=", importlib.metadata.version("torch"), "| numpy=", importlib.metadata.version("numpy"), "| CUDA=True | unbabel-comet=OK")'
 
 # Ensure Hybrid 22.3h manifests & local WAVs exist on fresh Molab sessions
 if [ ! -f "${REPO_DIR}/outputs/hybrid_clean/hybrid_train.jsonl" ] || [ ! -d "${REPO_DIR}/data/fleurs_raw/waves/train" ] || [ ! -d "${REPO_DIR}/data/vivos_raw/vivos/train" ]; then

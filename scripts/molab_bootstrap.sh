@@ -36,25 +36,23 @@ assert not bad, f"CRLF detected in shell scripts: {bad}"
 print("ALL_SH_LF_OK")
 PY
 
-echo "=== [4/5] Installing S2TT Dependencies (Preserving Native GPU PyTorch) ==="
+echo "=== [4/5] Installing S2TT Dependencies (Preserving Native GPU PyTorch & NumPy) ==="
 mkdir -p "${REPO_DIR}/data" "${REPO_DIR}/logs" "${REPO_DIR}/checkpoints" "${REPO_DIR}/outputs"
 TORCH_VER_BEFORE="$("${PY_BIN}" -c 'import importlib.metadata; print(importlib.metadata.version("torch"))')"
-printf "torch==%s\n" "${TORCH_VER_BEFORE}" > /tmp/pip_torch_constraint.txt
+NUMPY_VER_BEFORE="$("${PY_BIN}" -c 'import importlib.metadata; print(importlib.metadata.version("numpy"))')"
+printf "torch==%s\nnumpy==%s\n" "${TORCH_VER_BEFORE}" "${NUMPY_VER_BEFORE}" > /tmp/pip_native_constraints.txt
 
-"${PY_BIN}" -m pip install -q --upgrade-strategy only-if-needed -c /tmp/pip_torch_constraint.txt \
+"${PY_BIN}" -m pip install -q --upgrade-strategy only-if-needed -c /tmp/pip_native_constraints.txt \
   "transformers>=5.6.0" peft "datasets<4.0.0" accelerate sacrebleu soundfile librosa evaluate pyyaml scikit-learn matplotlib pytest sentencepiece protobuf
 
 if ! "${PY_BIN}" -c "import comet" >/dev/null 2>&1; then
-  echo "[DEPS] Installing unbabel-comet (pinned to native PyTorch ${TORCH_VER_BEFORE}) ..."
-  "${PY_BIN}" -m pip install -q --upgrade-strategy only-if-needed -c /tmp/pip_torch_constraint.txt unbabel-comet || {
-    echo "[DEPS] Fallback: installing unbabel-comet deps without touching native torch ..."
-    "${PY_BIN}" -m pip install -q --upgrade-strategy only-if-needed \
-      "pytorch-lightning>=2.0.0" "lightning>=2.0.0" "torchmetrics>=0.10.0" "jsonargparse[signatures]>=3.13.1" "entmax>=1.3" "scipy>=1.5.4"
-    "${PY_BIN}" -m pip install -q --no-deps unbabel-comet
-  }
+  echo "[DEPS] Installing unbabel-comet (--no-deps, preserving native PyTorch ${TORCH_VER_BEFORE} & NumPy ${NUMPY_VER_BEFORE}) ..."
+  "${PY_BIN}" -m pip install -q --upgrade-strategy only-if-needed -c /tmp/pip_native_constraints.txt \
+    "pytorch-lightning>=2.2.0" "torchmetrics>=0.10.0" "jsonargparse[signatures]>=3.13.1" "entmax>=1.3" "scipy>=1.11.0"
+  "${PY_BIN}" -m pip install -q --no-deps unbabel-comet
 fi
 
-"${PY_BIN}" -c 'import importlib.metadata, torch, transformers, peft, datasets, sacrebleu, comet; assert torch.cuda.is_available(), "CUDA lost!"; print("DEPS_OK | CUDA:", torch.cuda.is_available(), "| torch:", importlib.metadata.version("torch"), "| transformers:", transformers.__version__, "| peft:", peft.__version__, "| comet: OK")'
+"${PY_BIN}" -c 'import importlib.metadata, torch, numpy, transformers, peft, datasets, sacrebleu, comet; assert torch.cuda.is_available(), "CUDA lost!"; print("DEPS_OK | CUDA:", torch.cuda.is_available(), "| torch:", importlib.metadata.version("torch"), "| numpy:", importlib.metadata.version("numpy"), "| transformers:", transformers.__version__, "| peft:", peft.__version__, "| comet: OK")'
 
 echo "=== [5/5] Ensuring Rclone Is Installed ==="
 if ! command -v rclone >/dev/null 2>&1; then

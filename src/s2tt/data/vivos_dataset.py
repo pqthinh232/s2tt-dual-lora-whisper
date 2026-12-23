@@ -29,8 +29,25 @@ def load_manifest_jsonl(path: Path, max_samples: int = 0) -> list[dict[str, Any]
     return rows
 
 
+def is_fleurs_manifest_row(row: dict[str, Any]) -> bool:
+    """Return True if a manifest entry originates from Google FLEURS."""
+    ds_name = str(row.get("dataset", "")).strip().lower()
+    if "fleurs" in ds_name:
+        return True
+    if row.get("fleurs_id") is not None:
+        return True
+    utt_id = str(row.get("utt_id", "")).strip().upper()
+    if utt_id.startswith("FLEURS_"):
+        return True
+    for path_key in ("audio_root", "audio_relpath", "audio_abspath"):
+        val = str(row.get(path_key, "")).strip().lower()
+        if "fleurs_raw" in val or "/fleurs_" in val or "\\fleurs_" in val:
+            return True
+    return False
+
+
 class VivosS2TTDataset(Dataset):
-    """Loads VIVOS 16kHz audio + Vietnamese transcript (for CTC) + English target (for CE)."""
+    """Loads VIVOS / Hybrid 16kHz audio + Vietnamese transcript (for CTC) + English target (for CE)."""
 
     def __init__(
         self,
@@ -42,16 +59,25 @@ class VivosS2TTDataset(Dataset):
         max_duration_sec: float = 30.0,
         max_samples: int = 0,
         target_sr: int = 16000,
+        include_fleurs: bool = True,
     ) -> None:
         self.audio_root = Path(audio_root)
         self.feature_extractor = feature_extractor
         self.tokenizer = tokenizer
         self.ctc_vocab = ctc_vocab
         self.target_sr = target_sr
+        self.include_fleurs = bool(include_fleurs)
 
         raw_rows = load_manifest_jsonl(manifest_path, max_samples=0)
+        if not self.include_fleurs:
+            kept_rows = [r for r in raw_rows if not is_fleurs_manifest_row(r)]
+            self.excluded_fleurs_count = len(raw_rows) - len(kept_rows)
+        else:
+            kept_rows = raw_rows
+            self.excluded_fleurs_count = 0
+
         filtered = [
-            r for r in raw_rows if float(r.get("duration_sec", 0.0)) <= max_duration_sec
+            r for r in kept_rows if float(r.get("duration_sec", 0.0)) <= max_duration_sec
         ]
         if max_samples > 0:
             filtered = filtered[:max_samples]

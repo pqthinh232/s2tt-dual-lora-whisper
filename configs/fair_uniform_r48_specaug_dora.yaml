@@ -1,0 +1,31 @@
+inherits: "base_stage1.yaml"
+
+experiment:
+  run_id: "fair_uniform_r48_specaug_dora"
+  notes: "Fair Baseline: Uniform Large r_enc=48, r_dec=48 + SpecAugment + DoRA (alpha=2r, CTC=0, DP=0)"
+
+lora:
+  use_dora: true
+  encoder:
+    r: 48
+    alpha: 96
+  decoder:
+    r: 48
+    alpha: 96
+
+spec_augment:
+  enabled: true
+  mask_time_prob: 0.05
+  mask_time_length: 10
+  mask_feature_prob: 0.05
+  mask_feature_length: 10
+
+droppath:
+  enabled: false
+  drop_prob: 0.0
+
+multitask:
+  ctc_weight: 0.0
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/stage1/fair_uniform_r48_specaug_dora"

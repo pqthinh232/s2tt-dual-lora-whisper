@@ -38,8 +38,23 @@ PY
 
 echo "=== [4/5] Installing S2TT Dependencies (Preserving Native GPU PyTorch) ==="
 mkdir -p "${REPO_DIR}/data" "${REPO_DIR}/logs" "${REPO_DIR}/checkpoints" "${REPO_DIR}/outputs"
-"${PY_BIN}" -m pip install -q "transformers>=5.6.0" peft "datasets<4.0.0" accelerate sacrebleu soundfile librosa evaluate pyyaml scikit-learn matplotlib pytest
-"${PY_BIN}" -c 'import torch, transformers, peft, datasets, sacrebleu; assert torch.cuda.is_available(), "CUDA lost!"; print("DEPS_OK | CUDA:", torch.cuda.is_available(), "| transformers:", transformers.__version__, "| peft:", peft.__version__)'
+TORCH_VER_BEFORE="$("${PY_BIN}" -c 'import importlib.metadata; print(importlib.metadata.version("torch"))')"
+printf "torch==%s\n" "${TORCH_VER_BEFORE}" > /tmp/pip_torch_constraint.txt
+
+"${PY_BIN}" -m pip install -q --upgrade-strategy only-if-needed -c /tmp/pip_torch_constraint.txt \
+  "transformers>=5.6.0" peft "datasets<4.0.0" accelerate sacrebleu soundfile librosa evaluate pyyaml scikit-learn matplotlib pytest sentencepiece protobuf
+
+if ! "${PY_BIN}" -c "import comet" >/dev/null 2>&1; then
+  echo "[DEPS] Installing unbabel-comet (pinned to native PyTorch ${TORCH_VER_BEFORE}) ..."
+  "${PY_BIN}" -m pip install -q --upgrade-strategy only-if-needed -c /tmp/pip_torch_constraint.txt unbabel-comet || {
+    echo "[DEPS] Fallback: installing unbabel-comet deps without touching native torch ..."
+    "${PY_BIN}" -m pip install -q --upgrade-strategy only-if-needed \
+      "pytorch-lightning>=2.0.0" "lightning>=2.0.0" "torchmetrics>=0.10.0" "jsonargparse[signatures]>=3.13.1" "entmax>=1.3" "scipy>=1.5.4"
+    "${PY_BIN}" -m pip install -q --no-deps unbabel-comet
+  }
+fi
+
+"${PY_BIN}" -c 'import importlib.metadata, torch, transformers, peft, datasets, sacrebleu, comet; assert torch.cuda.is_available(), "CUDA lost!"; print("DEPS_OK | CUDA:", torch.cuda.is_available(), "| torch:", importlib.metadata.version("torch"), "| transformers:", transformers.__version__, "| peft:", peft.__version__, "| comet: OK")'
 
 echo "=== [5/5] Ensuring Rclone Is Installed ==="
 if ! command -v rclone >/dev/null 2>&1; then

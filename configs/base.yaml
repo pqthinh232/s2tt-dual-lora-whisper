@@ -53,6 +53,7 @@ data:
   fleurs_audio_root: "/home/marimo/s2tt-dual-lora-whisper/data/fleurs_raw"
   manifest_dir: "/home/marimo/s2tt-dual-lora-whisper/outputs/hybrid_clean"
   train_manifest: "hybrid_train.jsonl"
+  include_fleurs_train: true
   val_manifest: "vivos_val.jsonl"
   fleurs_val_manifest: "fleurs_val.jsonl"
   test_manifest: "vivos_test.jsonl"

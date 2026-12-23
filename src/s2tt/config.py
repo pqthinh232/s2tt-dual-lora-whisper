@@ -65,6 +65,35 @@ def load_config(config_path: Path, overrides: list[str] | None = None) -> dict[s
     return cfg
 
 
+def apply_seed_override(cfg: dict[str, Any], seed: int | None) -> dict[str, Any]:
+    """
+    Override `experiment.seed` and isolate `experiment.run_id` + `backup.rclone_dest`
+    by appending `_s<seed>` so multi-seed runs never overwrite existing runs or each other.
+    """
+    if seed is None:
+        return copy.deepcopy(cfg)
+
+    out = copy.deepcopy(cfg)
+    seed_int = int(seed)
+    suffix = f"_s{seed_int}"
+
+    exp = out.setdefault("experiment", {})
+    exp["seed"] = seed_int
+    run_id = str(exp.get("run_id", "run")).strip() or "run"
+    if not run_id.endswith(suffix):
+        exp["run_id"] = f"{run_id}{suffix}"
+
+    backup = out.get("backup")
+    if isinstance(backup, dict):
+        rclone_dest = str(backup.get("rclone_dest", "")).strip()
+        if rclone_dest:
+            clean_dest = rclone_dest.rstrip("/")
+            if not clean_dest.endswith(suffix):
+                backup["rclone_dest"] = f"{clean_dest}{suffix}"
+
+    return out
+
+
 def get_git_commit(repo_dir: Path | None = None) -> str:
     try:
         res = subprocess.run(

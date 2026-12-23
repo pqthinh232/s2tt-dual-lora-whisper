@@ -16,12 +16,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from s2tt.config import load_config, save_effective_config
+from s2tt.config import apply_seed_override, load_config, save_effective_config
 from s2tt.data.ctc_vocab import VietnameseCharCTCVocab
 from s2tt.data.vivos_dataset import (
     VivosS2TTDataset,
     WhisperMultiTaskCollator,
     get_whisper_forced_prefix_ids,
+    is_fleurs_manifest_row,
+    load_manifest_jsonl,
 )
 from s2tt.models.droppath import DropPathSpec
 from s2tt.models.dual_lora import DualLoraSpec
@@ -29,10 +31,16 @@ from s2tt.models.whisper_multitask import SpecAugmentSpec, WhisperDualLoraMultiT
 from s2tt.training.trainer import DualLoraTrainer, set_global_seed
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train Asymmetric Dual-LoRA Whisper S2TT.")
     parser.add_argument("--config", type=Path, required=True, help="Path to experiment YAML config.")
     parser.add_argument("--output_dir", type=Path, required=True, help="Run checkpoint & log output directory.")
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional random seed override; automatically appends `_s<seed>` to `experiment.run_id` and `backup.rclone_dest`.",
+    )
     parser.add_argument(
         "--resume_from_checkpoint",
         type=Path,
@@ -56,7 +64,48 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="After training finishes (smoke mode), reload saved `latest` checkpoint and verify 1 eval pass.",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def prepare_train_config(
+    config_path: Path,
+    overrides: list[str] | None = None,
+    seed: int | None = None,
+) -> dict:
+    """Load YAML config, apply dot overrides, and apply optional `--seed` run_id/rclone isolation."""
+    cfg = load_config(config_path, overrides=overrides)
+    return apply_seed_override(cfg, seed)
+
+
+def build_train_dataset_from_config(
+    cfg: dict,
+    feature_extractor: object,
+    tokenizer: object,
+    ctc_vocab: VietnameseCharCTCVocab | None = None,
+) -> VivosS2TTDataset:
+    """Instantiate training dataset honoring `data.include_fleurs_train` (default True)."""
+    data_cfg = cfg["data"]
+    manifest_dir = Path(data_cfg["manifest_dir"])
+    audio_root = Path(data_cfg["vivos_audio_root"])
+    train_manifest = manifest_dir / data_cfg["train_manifest"]
+    include_fleurs_train = bool(data_cfg.get("include_fleurs_train", True))
+    ds = VivosS2TTDataset(
+        manifest_path=train_manifest,
+        audio_root=audio_root,
+        feature_extractor=feature_extractor,
+        tokenizer=tokenizer,
+        ctc_vocab=ctc_vocab,
+        max_duration_sec=float(data_cfg.get("max_duration_sec", 30.0)),
+        max_samples=int(data_cfg.get("max_train_samples", 0)),
+        include_fleurs=include_fleurs_train,
+    )
+    if not include_fleurs_train:
+        print(
+            f"[DATA] include_fleurs_train=False -> excluded {ds.excluded_fleurs_count} FLEURS rows; "
+            f"kept {len(ds)} VIVOS-only training utterances.",
+            flush=True,
+        )
+    return ds
 
 
 def resolve_torch_dtype(dtype_str: str) -> torch.dtype:
@@ -72,12 +121,17 @@ def resolve_torch_dtype(dtype_str: str) -> torch.dtype:
 
 def main() -> None:
     args = parse_args()
-    cfg = load_config(args.config, overrides=args.override)
+    cfg = prepare_train_config(args.config, overrides=args.override, seed=args.seed)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     save_effective_config(cfg, args.output_dir)
 
     seed = int(cfg["experiment"].get("seed", 42))
     set_global_seed(seed)
+    print(
+        f"[EXPERIMENT] run_id={cfg['experiment']['run_id']} | seed={seed} | "
+        f"rclone_dest={cfg.get('backup', {}).get('rclone_dest', '')}",
+        flush=True,
+    )
 
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -93,8 +147,9 @@ def main() -> None:
     audio_root = Path(data_cfg["vivos_audio_root"])
     train_manifest = manifest_dir / data_cfg["train_manifest"]
     val_manifest = manifest_dir / data_cfg["val_manifest"]
+    include_fleurs_train = bool(data_cfg.get("include_fleurs_train", True))
 
-    # Build CTC vocabulary strictly from train.jsonl (or reload existing vocab on resume)
+    # Build CTC vocabulary strictly from active training rows (or reload existing vocab on resume)
     ctc_weight = float(cfg.get("multitask", {}).get("ctc_weight", 0.30))
     ctc_vocab: VietnameseCharCTCVocab | None = None
     vocab_path = args.output_dir / "ctc_vocab.json"
@@ -114,9 +169,21 @@ def main() -> None:
                 flush=True,
             )
         else:
-            ctc_vocab = VietnameseCharCTCVocab.build_from_train_manifest(train_manifest)
+            if include_fleurs_train:
+                ctc_vocab = VietnameseCharCTCVocab.build_from_train_manifest(train_manifest)
+            else:
+                vivos_only_texts = [
+                    str(r.get("vi_norm") or r.get("vi_raw") or "")
+                    for r in load_manifest_jsonl(train_manifest)
+                    if not is_fleurs_manifest_row(r)
+                ]
+                ctc_vocab = VietnameseCharCTCVocab.build_from_texts(vivos_only_texts)
             ctc_vocab.save(vocab_path)
-            print(f"[CTC] Built CTC vocab strictly from {train_manifest} ({len(ctc_vocab)} chars)", flush=True)
+            print(
+                f"[CTC] Built CTC vocab strictly from {train_manifest} "
+                f"(include_fleurs_train={include_fleurs_train}, {len(ctc_vocab)} chars)",
+                flush=True,
+            )
 
     model_name = str(cfg["model"]["pretrained_name"])
     model_dtype = resolve_torch_dtype(str(cfg["model"].get("dtype", "bfloat16")))
@@ -168,14 +235,11 @@ def main() -> None:
         json.dumps(param_summary, indent=2) + "\n", encoding="utf-8"
     )
 
-    train_ds = VivosS2TTDataset(
-        manifest_path=train_manifest,
-        audio_root=audio_root,
+    train_ds = build_train_dataset_from_config(
+        cfg=cfg,
         feature_extractor=processor.feature_extractor,
         tokenizer=processor.tokenizer,
         ctc_vocab=ctc_vocab,
-        max_duration_sec=float(data_cfg.get("max_duration_sec", 30.0)),
-        max_samples=int(data_cfg.get("max_train_samples", 0)),
     )
     val_ds = VivosS2TTDataset(
         manifest_path=val_manifest,

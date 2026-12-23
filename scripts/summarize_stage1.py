@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile Stage-1 Clean PEFT & Function-Aware Selective LoRA results alongside Round-1 baselines."""
+"""Compile Stage-1 & Fair-Closure master tables (Quality, COMET, Dynamics, Paired Bootstrap & Latency)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 ROUND1_ANCHOR_ROWS: list[dict[str, Any]] = [
     {
@@ -70,17 +71,21 @@ STAGE1_RUN_SPECS: list[tuple[str, str, str]] = [
     ("Batch1", "clean_reverse_r64_r16", "B1: Clean Reverse r64/r16 (Enc-Heavy)"),
     ("Batch1", "clean_asym_r32_r8", "B1: Clean Compact r32/r8 (Enc-Heavy)"),
     ("Batch1", "clean_asym_r16_r64", "B1: Clean Decoder-Heavy r16/r64 (Pure Ref)"),
-    ("Batch2", "exp_selective_v1_freeze_self_specaug", "**B2: Selective v1 (0/32 | 32/0 + SpecAug)**"),
-    ("Batch2", "exp_selective_v2_low_self_specaug", "**B2: Selective v2 (0/32 | 32/4 + SpecAug)**"),
-    ("Batch2", "exp_selective_v3_enc_low4_self4_specaug", "**B2: Selective v3 (4/32 | 32/4 + SpecAug)**"),
+    ("Batch2", "exp_selective_v1_freeze_self_specaug", "B2: Selective v1 (0/32, 32/0 + SpecAug)"),
+    ("Batch2", "exp_selective_v2_low_self_specaug", "B2: Selective v2 (0/32, 32/4 + SpecAug)"),
+    ("Batch2", "exp_selective_v3_enc_low4_self4_specaug", "B2: Selective v3 (4/32, 32/4 + SpecAug)"),
     ("Batch2", "abl_selective_v2_no_specaug", "B2 Abl: Selective v2 w/o SpecAugment"),
-    ("Batch3", "exp_selective_v2_dora", "**B3: Selective v2 + DoRA**"),
-    ("Batch3", "exp_selective_v2_difflr", "**B3: Selective v2 + DiffLR (1e-4 / 5e-5)**"),
+    ("Batch3", "exp_selective_v2_dora", "**Proposed: Selective v2 + DoRA (0/32, 32/4 + SpecAug + DoRA)**"),
+    ("Batch3", "exp_selective_v2_difflr", "B3: Selective v2 + DiffLR (1e-4 / 5e-5)"),
+    ("FairClosure", "fair_uniform_r16_specaug_dora", "**Fair: Uniform r16/r16 + SpecAug + DoRA**"),
+    ("FairClosure", "fair_uniform_r48_specaug_dora", "**Fair: Uniform r48/r48 + SpecAug + DoRA**"),
+    ("FairClosure", "fair_reverse_r64_r16_specaug_dora", "**Fair: Reverse r64/r16 + SpecAug + DoRA**"),
+    ("OOD-ZeroFLEURS", "ood_selective_v2_dora_vivos_only", "**True OOD: Selective v2 + DoRA (VIVOS-Only, 0% FLEURS)**"),
 ]
 
 
-def load_json_if_exists(path: Path) -> dict[str, Any] | None:
-    if path.exists():
+def load_json_if_exists(path: Path | None) -> dict[str, Any] | None:
+    if path is not None and path.exists():
         return json.loads(path.read_text(encoding="utf-8"))
     return None
 
@@ -94,6 +99,14 @@ def fmt(val: Any, digits: int = 2) -> str:
         return str(val)
 
 
+def fmt_p(val: Any) -> str:
+    if val is None:
+        return "—"
+    p = float(val)
+    star = "**" if p < 0.01 else ("*" if p < 0.05 else "")
+    return f"<0.001{star}" if p < 0.001 else f"{p:.4f}{star}"
+
+
 def fmt_params(val: Any) -> str:
     if val is None:
         return "—"
@@ -104,15 +117,56 @@ def fmt_params(val: Any) -> str:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Compile Stage-1 master comparison Markdown & JSON table.")
+    p = argparse.ArgumentParser(description="Compile Stage-1 & Fair-Closure master comparison Markdown & JSON.")
     p.add_argument("--stage1_root", type=Path, required=True, help="Directory holding eval_<run_id> and dynamics/.")
     p.add_argument("--output_prefix", type=Path, required=True, help="Output file prefix (writes .md and .json).")
+    p.add_argument(
+        "--comet_sigtest_json",
+        type=Path,
+        default=None,
+        help="Optional path to `comet_and_sigtest.json` (auto-detected under stage1_root/comet_sigtest if omitted).",
+    )
+    p.add_argument(
+        "--latency_json",
+        type=Path,
+        default=None,
+        help="Optional path to `latency_vram.json` (auto-detected under outputs/benchmarks if omitted).",
+    )
     args = p.parse_args()
 
     dynamics_dir = args.stage1_root / "dynamics"
-    rows: list[dict[str, Any]] = [dict(r) for r in ROUND1_ANCHOR_ROWS]
+    comet_path = args.comet_sigtest_json or (args.stage1_root / "comet_sigtest" / "comet_and_sigtest.json")
+    latency_path = args.latency_json or (REPO_ROOT / "outputs" / "benchmarks" / "latency_vram.json")
 
-    for batch_tag, run_id, label in STAGE1_RUN_SPECS:
+    comet_data = load_json_if_exists(comet_path)
+    latency_data = load_json_if_exists(latency_path)
+
+    fleurs_cs = (comet_data or {}).get("benchmarks", {}).get("fleurs_test", {}).get("systems", {})
+    vivos_cs = (comet_data or {}).get("benchmarks", {}).get("vivos_test_unseen", {}).get("systems", {})
+    has_comet = any(
+        s.get("comet") is not None for s in list(fleurs_cs.values()) + list(vivos_cs.values())
+    )
+
+    rows: list[dict[str, Any]] = []
+    for r in ROUND1_ANCHOR_ROWS:
+        item = dict(r)
+        rid = item["run_id"]
+        item["vivos_unseen_comet"] = vivos_cs.get(rid, {}).get("comet")
+        item["fleurs_comet"] = fleurs_cs.get(rid, {}).get("comet")
+        item["fleurs_bleu_p"] = fleurs_cs.get(rid, {}).get("bleu_p_value")
+        item["fleurs_chrfpp_p"] = fleurs_cs.get(rid, {}).get("chrfpp_p_value")
+        rows.append(item)
+
+    known_ids = {rid for _, rid, _ in STAGE1_RUN_SPECS}
+    specs_to_collect = list(STAGE1_RUN_SPECS)
+    for extra_eval in sorted(args.stage1_root.glob("eval_*")):
+        if not extra_eval.is_dir() or extra_eval.name == "eval_baselines":
+            continue
+        rid = extra_eval.name[len("eval_") :]
+        if rid not in known_ids:
+            specs_to_collect.append(("MultiSeed", rid, f"Seed Run: `{rid}`"))
+
+    for batch_tag, run_id, label in specs_to_collect:
         ev = load_json_if_exists(args.stage1_root / f"eval_{run_id}" / "eval_metrics.json")
         dyn = load_json_if_exists(dynamics_dir / f"dynamics_{run_id}.json")
         if not ev and not dyn:
@@ -130,9 +184,13 @@ def main() -> None:
                 "trainable_params": (ev or {}).get("trainable_params"),
                 "vivos_unseen_bleu": vu.get("bleu"),
                 "vivos_full_bleu": vf.get("bleu"),
+                "vivos_unseen_comet": vivos_cs.get(run_id, {}).get("comet", vu.get("comet")),
                 "fleurs_bleu": ff.get("bleu"),
                 "fleurs_chrf": ff.get("chrf"),
                 "fleurs_chrfpp": ff.get("chrfpp", ff.get("chrf2")),
+                "fleurs_comet": fleurs_cs.get(run_id, {}).get("comet", ff.get("comet")),
+                "fleurs_bleu_p": fleurs_cs.get(run_id, {}).get("bleu_p_value"),
+                "fleurs_chrfpp_p": fleurs_cs.get(run_id, {}).get("chrfpp_p_value"),
                 "fleurs_rep": ff.get("repetition_rate"),
                 "encoder_drift_l2": ft_d.get("encoder_drift_l2"),
                 "cross_modal_cka": ft_d.get("cross_modal_cka"),
@@ -140,25 +198,74 @@ def main() -> None:
         )
 
     md_lines = [
-        "# Stage-1 Results: Clean PEFT Ablation & Function-Aware Selective LoRA (Hybrid 22.3h)",
+        "# Stage-1 & Fair-Closure Master Results (Low-Resource Vi->En Direct S2TT)",
         "",
-        "| System / Configuration | Trainable Params | VIVOS Unseen BLEU | VIVOS Full BLEU | FLEURS BLEU | FLEURS chrF++ | FLEURS Rep% | Encoder Drift L2 | Cross-Modal CKA |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "## 1. Translation Quality, Semantic COMET & Representation Dynamics",
+        "",
     ]
-    for r in rows:
+
+    if has_comet or comet_data is not None:
         md_lines.append(
-            f"| {r['name']} | {fmt_params(r['trainable_params'])} | "
-            f"{fmt(r['vivos_unseen_bleu'])} | {fmt(r['vivos_full_bleu'])} | "
-            f"{fmt(r['fleurs_bleu'])} | {fmt(r['fleurs_chrfpp'])} | "
-            f"{fmt(r['fleurs_rep'])} | {fmt(r['encoder_drift_l2'], 4)} | "
-            f"{fmt(r['cross_modal_cka'], 4)} |"
+            "| System / Configuration | Params | VIVOS Unseen BLEU | VIVOS Unseen COMET | FLEURS BLEU | p (BLEU) | FLEURS chrF++ | FLEURS COMET | FLEURS Rep% | Encoder Drift L2 | CKA |"
+        )
+        md_lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for r in rows:
+            md_lines.append(
+                f"| {r['name']} | {fmt_params(r['trainable_params'])} | "
+                f"{fmt(r['vivos_unseen_bleu'])} | {fmt(r.get('vivos_unseen_comet'))} | "
+                f"{fmt(r['fleurs_bleu'])} | {fmt_p(r.get('fleurs_bleu_p'))} | "
+                f"{fmt(r['fleurs_chrfpp'])} | {fmt(r.get('fleurs_comet'))} | "
+                f"{fmt(r['fleurs_rep'])} | {fmt(r['encoder_drift_l2'], 4)} | "
+                f"{fmt(r['cross_modal_cka'], 4)} |"
+            )
+    else:
+        md_lines.append(
+            "| System / Configuration | Trainable Params | VIVOS Unseen BLEU | VIVOS Full BLEU | FLEURS BLEU | FLEURS chrF++ | FLEURS Rep% | Encoder Drift L2 | Cross-Modal CKA |"
+        )
+        md_lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for r in rows:
+            md_lines.append(
+                f"| {r['name']} | {fmt_params(r['trainable_params'])} | "
+                f"{fmt(r['vivos_unseen_bleu'])} | {fmt(r['vivos_full_bleu'])} | "
+                f"{fmt(r['fleurs_bleu'])} | {fmt(r['fleurs_chrfpp'])} | "
+                f"{fmt(r['fleurs_rep'])} | {fmt(r['encoder_drift_l2'], 4)} | "
+                f"{fmt(r['cross_modal_cka'], 4)} |"
+            )
+
+    if comet_path is not None and comet_path.with_name("COMET_AND_SIGTEST_SUMMARY.md").exists():
+        md_lines.extend(
+            [
+                "",
+                "---",
+                "",
+                comet_path.with_name("COMET_AND_SIGTEST_SUMMARY.md").read_text(encoding="utf-8").strip(),
+            ]
+        )
+
+    if latency_path is not None and latency_path.with_suffix(".md").exists():
+        md_lines.extend(
+            [
+                "",
+                "---",
+                "",
+                latency_path.with_suffix(".md").read_text(encoding="utf-8").strip(),
+            ]
         )
 
     args.output_prefix.parent.mkdir(parents=True, exist_ok=True)
     md_text = "\n".join(md_lines) + "\n"
     args.output_prefix.with_suffix(".md").write_text(md_text, encoding="utf-8")
     args.output_prefix.with_suffix(".json").write_text(
-        json.dumps({"stage1_results": rows}, indent=2, ensure_ascii=False) + "\n",
+        json.dumps(
+            {
+                "stage1_results": rows,
+                "comet_sigtest_included": comet_data is not None,
+                "latency_vram_included": latency_data is not None,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
         encoding="utf-8",
     )
     print(md_text, flush=True)

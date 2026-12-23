@@ -1,0 +1,12 @@
+inherits: "exp_selective_v2_dora.yaml"
+
+experiment:
+  run_id: "ood_selective_v2_dora_vivos_only"
+  notes: "True Zero-FLEURS OOD Protocol: Selective v2 + SpecAugment + DoRA trained strictly on VIVOS-train (0% FLEURS-train, 0% FLEURS-val)"
+
+data:
+  include_fleurs_train: false
+  fleurs_val_manifest: ""
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/stage1/ood_selective_v2_dora_vivos_only"

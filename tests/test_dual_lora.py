@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 import unittest
@@ -15,10 +16,16 @@ from transformers import WhisperConfig, WhisperForConditionalGeneration
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from s2tt.config import load_config
+from s2tt.config import apply_seed_override, load_config
 from s2tt.data.ctc_vocab import VietnameseCharCTCVocab
-from s2tt.data.vivos_dataset import WhisperMultiTaskCollator
+from s2tt.data.vivos_dataset import (
+    VivosS2TTDataset,
+    WhisperMultiTaskCollator,
+    is_fleurs_manifest_row,
+)
 from s2tt.models.droppath import DropPathSpec, apply_drop_path
 from s2tt.models.dual_lora import DualLoraSpec, verify_dual_lora_ranks
 from s2tt.models.whisper_multitask import SpecAugmentSpec, WhisperDualLoraMultiTask
@@ -701,6 +708,330 @@ class TestDualLoraWhisper(unittest.TestCase):
         self.assertAlmostEqual(c_diff["training"]["decoder_lr"], 5.0e-5)
         self.assertFalse(load_config(cfg_dir / "abl_selective_v2_no_specaug.yaml")["spec_augment"]["enabled"])
         self.assertTrue(load_config(cfg_dir / "exp_selective_v2_low_self_specaug.yaml")["spec_augment"]["enabled"])
+
+    def test_vivos_only_excludes_fleurs(self) -> None:
+        import train as train_script
+
+        ood_cfg = load_config(REPO_ROOT / "configs" / "ood_selective_v2_dora_vivos_only.yaml")
+        self.assertFalse(ood_cfg["data"]["include_fleurs_train"])
+        self.assertEqual(ood_cfg["data"]["fleurs_val_manifest"], "")
+
+        mixed_rows = [
+            {
+                "utt_id": "VIVOSSPK01_001",
+                "dataset": "vivos_silver",
+                "audio_relpath": "train/waves/VIVOSSPK01/VIVOSSPK01_001.wav",
+                "duration_sec": 4.2,
+                "vi_norm": "xin chào thế giới",
+                "en": "Hello world.",
+            },
+            {
+                "utt_id": "FLEURS_train_105_0",
+                "fleurs_id": 105,
+                "dataset": "fleurs_gold",
+                "audio_root": "/home/marimo/s2tt-dual-lora-whisper/data/fleurs_raw",
+                "audio_relpath": "waves/train/FLEURS_train_105_0.wav",
+                "duration_sec": 6.5,
+                "vi_norm": "châu âu là một lục địa nhỏ",
+                "en": "Europe is a small continent.",
+            },
+            {
+                "utt_id": "VIVOSSPK02_019",
+                "dataset": "vivos_silver",
+                "audio_relpath": "train/waves/VIVOSSPK02/VIVOSSPK02_019.wav",
+                "duration_sec": 5.1,
+                "vi_norm": "hôm nay trời rất đẹp",
+                "en": "The weather is very nice today.",
+            },
+            {
+                "utt_id": "FLEURS_train_105_0_rep1",
+                "fleurs_id": 105,
+                "dataset": "fleurs_gold",
+                "audio_relpath": "waves/train/FLEURS_train_105_0.wav",
+                "duration_sec": 6.5,
+                "vi_norm": "châu âu là một lục địa nhỏ",
+                "en": "Europe is a small continent.",
+            },
+            {
+                "utt_id": "FLEURS_train_208_4",
+                "audio_relpath": "waves/train/FLEURS_train_208_4.wav",
+                "duration_sec": 7.0,
+                "vi_norm": "một câu kiểm thử khác từ fleurs",
+                "en": "Another test sentence from FLEURS.",
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            manifest_path = tmp_dir / "hybrid_train.jsonl"
+            with manifest_path.open("w", encoding="utf-8", newline="\n") as f:
+                for r in mixed_rows:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+            ood_cfg["data"]["manifest_dir"] = str(tmp_dir)
+            ood_cfg["data"]["vivos_audio_root"] = str(tmp_dir)
+            ood_cfg["data"]["train_manifest"] = "hybrid_train.jsonl"
+
+            vivos_only_ds = train_script.build_train_dataset_from_config(
+                ood_cfg, feature_extractor=None, tokenizer=None
+            )
+            self.assertEqual(len(vivos_only_ds), 2)
+            self.assertEqual(vivos_only_ds.excluded_fleurs_count, 3)
+            self.assertTrue(all(not is_fleurs_manifest_row(r) for r in vivos_only_ds.rows))
+            self.assertEqual(
+                [r["utt_id"] for r in vivos_only_ds.rows],
+                ["VIVOSSPK01_001", "VIVOSSPK02_019"],
+            )
+
+            # Verify default include_fleurs=True preserves all 5 rows
+            hybrid_ds = VivosS2TTDataset(
+                manifest_path=manifest_path,
+                audio_root=tmp_dir,
+                feature_extractor=None,
+                tokenizer=None,
+                include_fleurs=True,
+            )
+            self.assertEqual(len(hybrid_ds), 5)
+
+    def test_seed_cli_override_isolation(self) -> None:
+        import train as train_script
+
+        cfg_path = REPO_ROOT / "configs" / "exp_selective_v2_dora.yaml"
+        base_cfg = load_config(cfg_path)
+        base_run_id = base_cfg["experiment"]["run_id"]
+        base_dest = base_cfg["backup"]["rclone_dest"]
+
+        parsed = train_script.parse_args(
+            ["--config", str(cfg_path), "--output_dir", "/tmp/ckpt_s123", "--seed", "123"]
+        )
+        self.assertEqual(parsed.seed, 123)
+
+        isolated_123 = train_script.prepare_train_config(
+            parsed.config, overrides=parsed.override, seed=parsed.seed
+        )
+        self.assertEqual(isolated_123["experiment"]["seed"], 123)
+        self.assertEqual(isolated_123["experiment"]["run_id"], f"{base_run_id}_s123")
+        self.assertEqual(isolated_123["backup"]["rclone_dest"], f"{base_dest}_s123")
+        self.assertNotEqual(isolated_123["experiment"]["run_id"], base_run_id)
+        self.assertNotEqual(isolated_123["backup"]["rclone_dest"], base_dest)
+
+        # Verify 3-seed sweep (42, 123, 2026) produces 3 mutually isolated run_ids and rclone_dests
+        run_ids = {base_run_id}
+        dests = {base_dest}
+        for s in (42, 123, 2026):
+            c_s = apply_seed_override(base_cfg, s)
+            self.assertEqual(c_s["experiment"]["seed"], s)
+            self.assertNotIn(c_s["experiment"]["run_id"], run_ids)
+            self.assertNotIn(c_s["backup"]["rclone_dest"], dests)
+            run_ids.add(c_s["experiment"]["run_id"])
+            dests.add(c_s["backup"]["rclone_dest"])
+
+        # Omitting --seed leaves run_id and rclone_dest completely untouched
+        untouched = train_script.prepare_train_config(cfg_path, overrides=[], seed=None)
+        self.assertEqual(untouched["experiment"]["run_id"], base_run_id)
+        self.assertEqual(untouched["backup"]["rclone_dest"], base_dest)
+
+    def test_dora_merge_and_unload_exact(self) -> None:
+        dora_cfg = load_config(REPO_ROOT / "configs" / "exp_selective_v2_dora.yaml")
+        lora_dict = dict(dora_cfg["lora"])
+        lora_dict["encoder_split_layer"] = 2  # Map 32-layer split=16 proportionally onto 4-layer CPU mini-Whisper
+        spec = DualLoraSpec.from_config(lora_dict)
+        self.assertTrue(spec.use_dora)
+        self.assertEqual(
+            spec.resolved_zones(),
+            {
+                "encoder_low": (0, 0),
+                "encoder_high": (32, 64),
+                "decoder_self_attn": (4, 8),
+                "decoder_cross_attn": (32, 64),
+            },
+        )
+
+        base = make_tiny_whisper(num_layers=4, d_model=64).float()
+        wrapper = WhisperDualLoraMultiTask.from_base_model(
+            base_model=base,
+            lora_spec=spec,
+            droppath_spec=DropPathSpec(enabled=False, drop_prob=0.0),
+            ctc_vocab_size=0,
+            ctc_weight=0.0,
+        ).float()
+
+        # Perturb BOTH lora_B and DoRA magnitude vectors so directional + magnitude updates are non-trivial
+        init_nonzero_lora_b(wrapper.whisper, std=0.08)
+        gen = torch.Generator().manual_seed(2026)
+        perturbed_mag_count = 0
+        for name, param in wrapper.whisper.named_parameters():
+            if "lora_magnitude_vector" in name:
+                with torch.no_grad():
+                    noise = 1.0 + 0.15 * torch.randn(param.shape, generator=gen, dtype=param.dtype)
+                    param.mul_(noise)
+                perturbed_mag_count += 1
+        self.assertGreater(perturbed_mag_count, 0, "Expected DoRA magnitude vectors in Selective v2 + DoRA")
+
+        wrapper.eval()
+        torch.manual_seed(77)
+        feats = torch.randn(3, 16, 100, dtype=torch.float32)
+        dec_in = torch.tensor([[1, 9, 14, 21, 5], [1, 4, 8, 12, 2], [1, 31, 7, 2, 2]], dtype=torch.long)
+
+        with torch.inference_mode():
+            logits_before = wrapper(input_features=feats, decoder_input_ids=dec_in)["logits"]
+
+        merged = wrapper.export_inference_model()
+        merged.eval()
+
+        # Assert zero LoRA/DoRA modules or parameters remain anywhere in the merged model tree
+        self.assertIsInstance(merged, WhisperForConditionalGeneration)
+        remaining_lora_layers = [n for n, m in merged.named_modules() if isinstance(m, LoraLayer)]
+        remaining_lora_names = [
+            n for n, _ in list(merged.named_modules()) + list(merged.named_parameters()) + list(merged.named_buffers())
+            if "lora" in n.lower()
+        ]
+        self.assertEqual(remaining_lora_layers, [])
+        self.assertEqual(remaining_lora_names, [])
+
+        with torch.inference_mode():
+            logits_after = merged(input_features=feats, decoder_input_ids=dec_in).logits
+
+        self.assertTrue(
+            torch.allclose(logits_before, logits_after, atol=1e-4),
+            f"Max FP32 logit diff after DoRA merge_and_unload: {(logits_before - logits_after).abs().max().item()}",
+        )
+
+    def test_fair_closure_configs_and_paired_bootstrap_pipeline(self) -> None:
+        import score_comet_and_sigtest as sig_script
+
+        cfg_dir = REPO_ROOT / "configs"
+        prior_files = [
+            "clean_uniform_r16.yaml",
+            "clean_uniform_r48.yaml",
+            "clean_reverse_r64_r16.yaml",
+            "clean_asym_r32_r8.yaml",
+            "clean_asym_r16_r64.yaml",
+            "exp_selective_v1_freeze_self_specaug.yaml",
+            "exp_selective_v2_low_self_specaug.yaml",
+            "exp_selective_v3_enc_low4_self4_specaug.yaml",
+            "abl_selective_v2_no_specaug.yaml",
+            "exp_selective_v2_dora.yaml",
+            "exp_selective_v2_difflr.yaml",
+        ]
+        new_files = [
+            "fair_uniform_r16_specaug_dora.yaml",
+            "fair_uniform_r48_specaug_dora.yaml",
+            "fair_reverse_r64_r16_specaug_dora.yaml",
+            "ood_selective_v2_dora_vivos_only.yaml",
+        ]
+
+        seen_ids = {load_config(cfg_dir / f)["experiment"]["run_id"] for f in prior_files}
+        seen_dests = {load_config(cfg_dir / f)["backup"]["rclone_dest"] for f in prior_files}
+
+        expected_ranks = {
+            "fair_uniform_r16_specaug_dora.yaml": (16, 16, 16, 16),
+            "fair_uniform_r48_specaug_dora.yaml": (48, 48, 48, 48),
+            "fair_reverse_r64_r16_specaug_dora.yaml": (64, 64, 16, 16),
+            "ood_selective_v2_dora_vivos_only.yaml": (0, 32, 4, 32),
+        }
+        for fname in new_files:
+            c = load_config(cfg_dir / fname)
+            rid = c["experiment"]["run_id"]
+            dest = c["backup"]["rclone_dest"]
+            self.assertNotIn(rid, seen_ids, f"Collision on run_id: {rid}")
+            self.assertNotIn(dest, seen_dests, f"Collision on rclone_dest: {dest}")
+            seen_ids.add(rid)
+            seen_dests.add(dest)
+
+            self.assertAlmostEqual(c["multitask"]["ctc_weight"], 0.0)
+            self.assertFalse(c["droppath"]["enabled"])
+            self.assertTrue(c["spec_augment"]["enabled"])
+            self.assertTrue(c["lora"]["use_dora"])
+            spec = DualLoraSpec.from_config(c["lora"])
+            zones = spec.resolved_zones()
+            exp_r = expected_ranks[fname]
+            self.assertEqual(
+                (
+                    zones["encoder_low"][0],
+                    zones["encoder_high"][0],
+                    zones["decoder_self_attn"][0],
+                    zones["decoder_cross_attn"][0],
+                ),
+                exp_r,
+            )
+            for zname, (zr, za) in zones.items():
+                self.assertEqual(za, 2 * zr, f"{fname} zone {zname}: expected alpha=2*r")
+
+        # End-to-end CPU check of `score_comet_and_sigtest.py` (--skip_comet)
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            s1_dir = troot / "stage1"
+            bl_dir = troot / "baselines"
+            mf_dir = troot / "manifests"
+            s1_dir.mkdir()
+            bl_dir.mkdir()
+            mf_dir.mkdir()
+
+            fleurs_rows = [
+                {"utt_id": f"FLEURS_test_{i}_0", "vi_raw": f"Câu tiếng Việt số {i}.", "en": f"This is English reference sentence number {i}."}
+                for i in range(6)
+            ]
+            vivos_rows = [
+                {
+                    "utt_id": f"VIVOS_test_{i}",
+                    "vi_raw": f"Câu VIVOS số {i}",
+                    "en": f"VIVOS English sentence number {i}.",
+                    "is_seen_in_train": (i == 0),  # i=0 is seen -> must be excluded from Unseen (5 unseen remain)
+                }
+                for i in range(6)
+            ]
+            for path, rows in [(mf_dir / "fleurs_test.jsonl", fleurs_rows), (mf_dir / "vivos_test.jsonl", vivos_rows)]:
+                with path.open("w", encoding="utf-8", newline="\n") as f:
+                    for r in rows:
+                        f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+            # Anchor (`exp_selective_v2_dora`) matches reference closely; `zero_shot_whisper` is weaker
+            anchor_eval = s1_dir / "eval_exp_selective_v2_dora"
+            anchor_eval.mkdir()
+            fair_eval = s1_dir / "eval_fair_uniform_r16_specaug_dora"
+            fair_eval.mkdir()
+
+            for bm, rows in [("fleurs_test", fleurs_rows), ("vivos_test", vivos_rows)]:
+                with (anchor_eval / f"{bm}_preds.jsonl").open("w", encoding="utf-8", newline="\n") as f:
+                    for r in rows:
+                        f.write(json.dumps({"utt_id": r["utt_id"], "vi_norm": r["vi_raw"].lower(), "ref": r["en"], "pred": r["en"]}) + "\n")
+                with (fair_eval / f"{bm}_preds.jsonl").open("w", encoding="utf-8", newline="\n") as f:
+                    for r in rows:
+                        f.write(json.dumps({"utt_id": r["utt_id"], "vi_norm": r["vi_raw"].lower(), "ref": r["en"], "pred": r["en"].replace("reference ", "")}) + "\n")
+                # Note: eval_baselines intentionally omits `is_seen_in_train`, testing canonical manifest filtering!
+                with (bl_dir / f"zero_shot_whisper_{bm}_preds.jsonl").open("w", encoding="utf-8", newline="\n") as f:
+                    for r in rows:
+                        f.write(json.dumps({"utt_id": r["utt_id"], "vi_norm": r["vi_raw"].lower(), "ref": r["en"], "pred": "wrong translation output"}) + "\n")
+
+            out_json = troot / "out" / "sig.json"
+            out_md = troot / "out" / "sig.md"
+            rep = sig_script.main(
+                [
+                    "--stage1_root",
+                    str(s1_dir),
+                    "--baselines_dirs",
+                    str(bl_dir),
+                    "--extra_eval_roots",
+                    "--fleurs_manifest",
+                    str(mf_dir / "fleurs_test.jsonl"),
+                    "--vivos_manifest",
+                    str(mf_dir / "vivos_test.jsonl"),
+                    "--skip_comet",
+                    "--n_bootstrap",
+                    "100",
+                    "--output_json",
+                    str(out_json),
+                    "--output_md",
+                    str(out_md),
+                ]
+            )
+            self.assertEqual(rep["benchmarks"]["fleurs_test"]["num_samples"], 6)
+            self.assertEqual(rep["benchmarks"]["vivos_test_unseen"]["num_samples"], 5)
+            zs_fleurs = rep["benchmarks"]["fleurs_test"]["systems"]["zero_shot_whisper"]
+            self.assertIsNotNone(zs_fleurs["bleu_p_value"])
+            self.assertGreater(zs_fleurs["delta_bleu_anchor_minus_sys"], 50.0)
+            self.assertTrue(out_json.exists() and out_md.exists())
 
 
 if __name__ == "__main__":

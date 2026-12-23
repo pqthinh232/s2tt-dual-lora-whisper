@@ -19,6 +19,7 @@ set -euo pipefail
 SKIP_SMOKE="false"
 FORCE_COMET="false"
 FORCE_LATENCY="false"
+SKIP_CASCADED="false"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -34,9 +35,13 @@ while [[ $# -gt 0 ]]; do
             FORCE_LATENCY="true"
             shift 1
             ;;
+        --skip_cascaded)
+            SKIP_CASCADED="true"
+            shift 1
+            ;;
         *)
             echo "Unknown argument: $1" >&2
-            echo "Usage: $0 [--skip_smoke] [--force_comet] [--force_latency]" >&2
+            echo "Usage: $0 [--skip_smoke] [--force_comet] [--force_latency] [--skip_cascaded]" >&2
             exit 1
             ;;
     esac
@@ -274,6 +279,11 @@ if [ "${FORCE_LATENCY}" = "true" ] || [ ! -f "${BENCH_DIR}/latency_vram.json" ];
         PROPOSED_CFG="${REPO_DIR}/configs/exp_selective_v2_dora.yaml"
     fi
 
+    BENCH_EXTRA_ARGS=()
+    if [ "${SKIP_CASCADED}" = "true" ]; then
+        BENCH_EXTRA_ARGS=(--skip_cascaded)
+    fi
+
     "${PY_BIN}" "${REPO_DIR}/scripts/benchmark_latency.py" \
         --proposed_config "${PROPOSED_CFG}" \
         --proposed_checkpoint_dir "${PROPOSED_CKPT_ROOT}/best_val_unseen" \
@@ -283,7 +293,8 @@ if [ "${FORCE_LATENCY}" = "true" ] || [ ! -f "${BENCH_DIR}/latency_vram.json" ];
         --warmup_samples 5 \
         --batch_sizes 1 16 \
         --num_beams 4 \
-        --output_dir "${BENCH_DIR}"
+        --output_dir "${BENCH_DIR}" \
+        "${BENCH_EXTRA_ARGS[@]}"
     rclone copy "${BENCH_DIR}" "${DRIVE_STAGE1}/benchmarks" --transfers=4
 else
     echo "[SKIP] Latency & VRAM benchmark already exists at ${BENCH_DIR}/latency_vram.json."

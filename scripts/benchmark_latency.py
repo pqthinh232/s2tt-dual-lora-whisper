@@ -227,6 +227,7 @@ def benchmark_all_systems(
     max_merge_bleu_diff: float,
     device: torch.device,
     dtype: torch.dtype,
+    skip_cascaded: bool = False,
 ) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     prev_verbosity = hf_logging.get_verbosity()
@@ -355,65 +356,74 @@ def benchmark_all_systems(
         # 3. Cascaded (vinai/PhoWhisper-large + facebook/nllb-200-distilled-600M)
         #    Both resident on GPU concurrently for true real-time latency & VRAM
         # ------------------------------------------------------------------
-        print("[BENCH 3/4] Benchmarking Cascaded (PhoWhisper-large + NLLB-600M) ...", flush=True)
-        asr_id = "vinai/PhoWhisper-large"
-        mt_id = "facebook/nllb-200-distilled-600M"
-        asr_proc = WhisperProcessor.from_pretrained(asr_id)
-        asr_model = load_pretrained_whisper(asr_id, dtype).to(device).eval()
-        if getattr(asr_model, "generation_config", None) is not None:
-            asr_model.generation_config.max_length = None
+        if skip_cascaded:
+            print("[BENCH 3/4] Skipping Cascaded (PhoWhisper-large + NLLB-600M) per --skip_cascaded.", flush=True)
+        else:
+            print("[BENCH 3/4] Benchmarking Cascaded (PhoWhisper-large + NLLB-600M) ...", flush=True)
+            asr_id = "vinai/PhoWhisper-large"
+            mt_id = "facebook/nllb-200-distilled-600M"
+            try:
+                asr_proc = WhisperProcessor.from_pretrained(asr_id)
+                asr_model = load_pretrained_whisper(asr_id, dtype).to(device).eval()
+                if getattr(asr_model, "generation_config", None) is not None:
+                    asr_model.generation_config.max_length = None
 
-        mt_tok = AutoTokenizer.from_pretrained(mt_id, src_lang="vie_Latn")
-        try:
-            mt_model = AutoModelForSeq2SeqLM.from_pretrained(mt_id, dtype=dtype).to(device).eval()
-        except TypeError:
-            mt_model = AutoModelForSeq2SeqLM.from_pretrained(mt_id, torch_dtype=dtype).to(device).eval()
-        bos_id = mt_tok.convert_tokens_to_ids("eng_Latn")
+                mt_tok = AutoTokenizer.from_pretrained(mt_id, src_lang="vie_Latn")
+                try:
+                    mt_model = AutoModelForSeq2SeqLM.from_pretrained(mt_id, dtype=dtype).to(device).eval()
+                except TypeError:
+                    mt_model = AutoModelForSeq2SeqLM.from_pretrained(mt_id, torch_dtype=dtype).to(device).eval()
+                bos_id = mt_tok.convert_tokens_to_ids("eng_Latn")
 
-        def cascaded_fn(batch_audio: list[np.ndarray]) -> list[str]:
-            feats = asr_proc.feature_extractor(
-                batch_audio, sampling_rate=16000, return_tensors="pt"
-            ).input_features.to(device=device, dtype=dtype if device.type == "cuda" else torch.float32)
-            with torch.amp.autocast(
-                device_type=device.type,
-                dtype=dtype,
-                enabled=(device.type == "cuda" and dtype != torch.float32),
-            ):
-                asr_ids = asr_model.generate(
-                    input_features=feats,
-                    language="vi",
-                    task="transcribe",
-                    num_beams=num_beams,
-                    max_new_tokens=max_new_tokens,
+                def cascaded_fn(batch_audio: list[np.ndarray]) -> list[str]:
+                    feats = asr_proc.feature_extractor(
+                        batch_audio, sampling_rate=16000, return_tensors="pt"
+                    ).input_features.to(device=device, dtype=dtype if device.type == "cuda" else torch.float32)
+                    with torch.amp.autocast(
+                        device_type=device.type,
+                        dtype=dtype,
+                        enabled=(device.type == "cuda" and dtype != torch.float32),
+                    ):
+                        asr_ids = asr_model.generate(
+                            input_features=feats,
+                            language="vi",
+                            task="transcribe",
+                            num_beams=num_beams,
+                            max_new_tokens=max_new_tokens,
+                        )
+                    vi_texts = [t.strip() for t in asr_proc.batch_decode(asr_ids, skip_special_tokens=True)]
+                    mt_inp = mt_tok(
+                        vi_texts, padding=True, truncation=True, max_length=256, return_tensors="pt"
+                    ).to(device)
+                    with torch.amp.autocast(
+                        device_type=device.type,
+                        dtype=dtype,
+                        enabled=(device.type == "cuda" and dtype != torch.float32),
+                    ):
+                        mt_ids = mt_model.generate(
+                            **mt_inp,
+                            forced_bos_token_id=bos_id,
+                            num_beams=num_beams,
+                            max_new_tokens=max_new_tokens,
+                        )
+                    return [t.strip() for t in mt_tok.batch_decode(mt_ids, skip_special_tokens=True)]
+
+                casc_entry: dict[str, Any] = {
+                    "system_id": "cascaded_phowhisper_nllb600m",
+                    "name": "Cascaded (PhoWhisper-large + NLLB-600M)",
+                    "runs": {},
+                }
+                for bs in batch_sizes:
+                    st, _ = measure_runner(cascaded_fn, items, bs, warmup_samples, device)
+                    casc_entry["runs"][f"bs{bs}"] = st
+                results.append(casc_entry)
+                del asr_model, mt_model
+            except Exception as exc:
+                print(
+                    f"[WARN] Skipping Cascaded (PhoWhisper-large + NLLB-600M) due to load error: {exc}",
+                    flush=True,
                 )
-            vi_texts = [t.strip() for t in asr_proc.batch_decode(asr_ids, skip_special_tokens=True)]
-            mt_inp = mt_tok(
-                vi_texts, padding=True, truncation=True, max_length=256, return_tensors="pt"
-            ).to(device)
-            with torch.amp.autocast(
-                device_type=device.type,
-                dtype=dtype,
-                enabled=(device.type == "cuda" and dtype != torch.float32),
-            ):
-                mt_ids = mt_model.generate(
-                    **mt_inp,
-                    forced_bos_token_id=bos_id,
-                    num_beams=num_beams,
-                    max_new_tokens=max_new_tokens,
-                )
-            return [t.strip() for t in mt_tok.batch_decode(mt_ids, skip_special_tokens=True)]
-
-        casc_entry: dict[str, Any] = {
-            "system_id": "cascaded_phowhisper_nllb600m",
-            "name": "Cascaded (PhoWhisper-large + NLLB-600M)",
-            "runs": {},
-        }
-        for bs in batch_sizes:
-            st, _ = measure_runner(cascaded_fn, items, bs, warmup_samples, device)
-            casc_entry["runs"][f"bs{bs}"] = st
-        results.append(casc_entry)
-        del asr_model, mt_model
-        release_gpu()
+            release_gpu()
 
         # ------------------------------------------------------------------
         # 4. SeamlessM4T-v2-large
@@ -576,6 +586,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Max allowed BF16 BLEU difference between unmerged PEFT DoRA and merged Whisper across 100 samples.",
     )
     p.add_argument(
+        "--skip_cascaded",
+        action="store_true",
+        help="Skip Cascaded (PhoWhisper-large + NLLB-600M) latency benchmark (e.g. if gated on HF).",
+    )
+    p.add_argument(
         "--output_dir",
         type=Path,
         default=REPO_ROOT / "outputs" / "benchmarks",
@@ -616,6 +631,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         max_merge_bleu_diff=args.max_merge_bleu_diff,
         device=device,
         dtype=dtype,
+        skip_cascaded=args.skip_cascaded,
     )
 
     out_json = args.output_dir / "latency_vram.json"

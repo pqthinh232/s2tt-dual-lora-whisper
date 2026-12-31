@@ -306,6 +306,98 @@ def filter_and_rank_cpo_pairs(
     return ranked[:max_pairs] if max_pairs > 0 else ranked
 
 
+class _DirectMT5SentencePieceTokenizer:
+    """
+    Lightweight native C++ SentencePiece wrapper for mT5 (`spiece.model`).
+
+    Bypasses `transformers>=5.x`'s Python protobuf `SpmConverter`, which fails on
+    containers where `sentencepiece`'s generated protobuf version is newer than
+    the installed `protobuf` runtime. Uses `sentencepiece.SentencePieceProcessor`
+    directly in C++ and preserves exact mT5 vocab/sentinel IDs (`<extra_id_10> = 250089`).
+    """
+
+    def __init__(self, sp_processor: Any, extra_ids: int = 100) -> None:
+        self.sp = sp_processor
+        self.extra_ids = int(extra_ids)
+        self.sp_size = int(self.sp.get_piece_size())
+        self.vocab_size = self.sp_size + self.extra_ids if self.sp_size == 250000 else self.sp_size
+        self.pad_token_id = int(self.sp.pad_id()) if int(self.sp.pad_id()) >= 0 else 0
+        self.eos_token_id = int(self.sp.eos_id()) if int(self.sp.eos_id()) >= 0 else 1
+        self.unk_token_id = int(self.sp.unk_id()) if int(self.sp.unk_id()) >= 0 else 2
+
+    @classmethod
+    def from_hf_repo(
+        cls,
+        repo_id: str,
+        filename: str = "spiece.model",
+        extra_ids: int = 100,
+    ) -> "_DirectMT5SentencePieceTokenizer":
+        import sentencepiece as spm
+        from huggingface_hub import hf_hub_download
+
+        spiece_path = hf_hub_download(repo_id=repo_id, filename=filename)
+        sp = spm.SentencePieceProcessor(model_file=spiece_path)
+        return cls(sp, extra_ids=extra_ids)
+
+    def __len__(self) -> int:
+        return self.vocab_size
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        tid = int(self.sp.piece_to_id(token))
+        if tid != self.unk_token_id:
+            return tid
+        m = re.fullmatch(r"<extra_id_(\d+)>", token)
+        if m:
+            idx = int(m.group(1))
+            if 0 <= idx < self.extra_ids:
+                return int(self.vocab_size - 1 - idx)
+        return self.unk_token_id
+
+    def __call__(
+        self,
+        texts: list[str] | str,
+        max_length: int | None = None,
+        truncation: bool = True,
+        padding: bool = False,
+    ) -> dict[str, Any]:
+        single = isinstance(texts, str)
+        batch = [texts] if single else list(texts)
+        out_ids: list[list[int]] = []
+        for txt in batch:
+            ids = list(self.sp.encode(str(txt), out_type=int))
+            if truncation and max_length is not None and max_length > 0 and len(ids) >= max_length:
+                ids = ids[: max(max_length - 1, 0)]
+            ids.append(self.eos_token_id)
+            out_ids.append(ids)
+        if padding:
+            return self.pad({"input_ids": out_ids}, padding=True, return_tensors="pt")
+        return {"input_ids": out_ids[0] if single else out_ids}
+
+    def pad(
+        self,
+        encoded_inputs: dict[str, list[list[int]]],
+        padding: bool = True,
+        return_tensors: str = "pt",
+    ) -> dict[str, Any]:
+        import torch
+
+        seqs = encoded_inputs["input_ids"]
+        max_len = max((len(s) for s in seqs), default=1)
+        padded_ids: list[list[int]] = []
+        attn_masks: list[list[int]] = []
+        for s in seqs:
+            seq_list = list(s)
+            pad_n = max_len - len(seq_list)
+            padded_ids.append(seq_list + [self.pad_token_id] * pad_n)
+            attn_masks.append([1] * len(seq_list) + [0] * pad_n)
+        if return_tensors == "pt":
+            return {
+                "input_ids": torch.tensor(padded_ids, dtype=torch.long),
+                "attention_mask": torch.tensor(attn_masks, dtype=torch.long),
+            }
+        return {"input_ids": padded_ids, "attention_mask": attn_masks}
+
+
 class MetricX24QEScorer:
     """
     Google MetricX-24 (`google/metricx-24-hybrid-large-v2p6-bfloat16`) Regression Wrapper (Spec Section 2.3).
@@ -338,6 +430,7 @@ class MetricX24QEScorer:
         tok_errors: list[str] = []
         # Always prioritize official mT5 SentencePiece tokenizers (`google/mt5-xl`, `google/mt5-large`)
         # before the MetricX repo, because MetricX checkpoints often omit full `spiece.model` (250,100 vocab).
+        # If transformers' protobuf-based SpmConverter fails, fall back directly to C++ SentencePieceProcessor.
         for tok_cand in (tokenizer_name, "google/mt5-large", model_name):
             for use_fast in (True, False):
                 try:
@@ -355,6 +448,20 @@ class MetricX24QEScorer:
                     tok_errors.append(f"{tok_cand}(fast={use_fast}): {exc}")
             if tok is not None:
                 break
+            try:
+                cand_tok = _DirectMT5SentencePieceTokenizer.from_hf_repo(tok_cand)
+                cand_extra_10 = int(cand_tok.convert_tokens_to_ids(METRICX_EXTRA_ID_10_TOKEN))
+                if cand_tok.vocab_size >= 250000 and cand_extra_10 == METRICX_EXTRA_ID_10_ID:
+                    tok = cand_tok
+                    self.tokenizer_used = (
+                        f"{tok_cand} (direct-sentencepiece, sp_size={cand_tok.sp_size}, vocab={cand_tok.vocab_size})"
+                    )
+                    break
+                tok_errors.append(
+                    f"{tok_cand}(direct-spm): sp_size={cand_tok.sp_size}, vocab={cand_tok.vocab_size}, extra_id_10={cand_extra_10}"
+                )
+            except Exception as exc:
+                tok_errors.append(f"{tok_cand}(direct-spm): {exc}")
         if tok is None:
             raise RuntimeError(
                 f"Could not load valid 250k-vocab mT5 tokenizer mapping {METRICX_EXTRA_ID_10_TOKEN} -> "

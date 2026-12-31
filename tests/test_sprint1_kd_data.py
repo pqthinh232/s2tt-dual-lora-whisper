@@ -23,6 +23,7 @@ from s2tt.data.anti_leakage import (
 )
 from s2tt.data.cpqwd_scoring import (
     METRICX_EXTRA_ID_10_ID,
+    _DirectMT5SentencePieceTokenizer,
     check_candidate_hard_filter,
     compute_composite_score,
     compute_cpqwd_soft_weight,
@@ -356,6 +357,49 @@ class TestSprint1KDDataPipeline(unittest.TestCase):
         for (n1, p1), (n2, p2) in zip(ref_merged.named_parameters(), prod_merged.named_parameters()):
             self.assertEqual(n1, n2)
             self.assertTrue(torch.equal(p1, p2), f"Parameter mismatch on {n1} vs exact FP32->BF16 merge")
+
+    def test_direct_mt5_sentencepiece_tokenizer_fallback(self) -> None:
+        class _FakeSP:
+            def __init__(self, piece_size: int) -> None:
+                self._size = piece_size
+
+            def get_piece_size(self) -> int:
+                return self._size
+
+            def pad_id(self) -> int:
+                return 0
+
+            def eos_id(self) -> int:
+                return 1
+
+            def unk_id(self) -> int:
+                return 2
+
+            def piece_to_id(self, tok: str) -> int:
+                return 2  # mimic SPM without sentinel strings in vocab
+
+            def encode(self, text: str, out_type: type = int) -> list[int]:
+                return [10 + i for i in range(len(text.split()))]
+
+        for sp_size in (250000, 250100):
+            tok = _DirectMT5SentencePieceTokenizer(_FakeSP(sp_size), extra_ids=100)
+            self.assertEqual(tok.vocab_size, 250100)
+            self.assertEqual(tok.convert_tokens_to_ids("<extra_id_10>"), METRICX_EXTRA_ID_10_ID)
+            self.assertEqual(tok.convert_tokens_to_ids("<extra_id_0>"), 250099)
+            self.assertEqual(tok.convert_tokens_to_ids("<extra_id_99>"), 250000)
+
+        tok = _DirectMT5SentencePieceTokenizer(_FakeSP(250100), extra_ids=100)
+        enc = tok(["a b", "a b c d e f"], max_length=5, truncation=True, padding=False)
+        self.assertEqual(enc["input_ids"], [[10, 11, 1], [10, 11, 12, 13, 1]])
+
+        # Simulate MetricX strip_eos=True then pad
+        stripped = [seq[:-1] for seq in enc["input_ids"]]
+        padded = tok.pad({"input_ids": stripped}, padding=True, return_tensors="pt")
+        self.assertEqual(padded["input_ids"].shape, (2, 4))
+        self.assertEqual(padded["input_ids"][0].tolist(), [10, 11, 0, 0])
+        self.assertEqual(padded["attention_mask"][0].tolist(), [1, 1, 0, 0])
+        self.assertEqual(padded["input_ids"][1].tolist(), [10, 11, 12, 13])
+        self.assertEqual(padded["attention_mask"][1].tolist(), [1, 1, 1, 1])
 
 
 if __name__ == "__main__":

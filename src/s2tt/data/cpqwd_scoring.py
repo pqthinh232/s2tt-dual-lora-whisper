@@ -335,15 +335,31 @@ class MetricX24QEScorer:
         )
 
         tok = None
-        for tok_cand in (model_name, tokenizer_name, "google/mt5-large"):
-            try:
-                tok = AutoTokenizer.from_pretrained(tok_cand)
-                self.tokenizer_used = tok_cand
+        tok_errors: list[str] = []
+        # Always prioritize official mT5 SentencePiece tokenizers (`google/mt5-xl`, `google/mt5-large`)
+        # before the MetricX repo, because MetricX checkpoints often omit full `spiece.model` (250,100 vocab).
+        for tok_cand in (tokenizer_name, "google/mt5-large", model_name):
+            for use_fast in (True, False):
+                try:
+                    cand_tok = AutoTokenizer.from_pretrained(tok_cand, use_fast=use_fast)
+                    cand_extra_10 = int(cand_tok.convert_tokens_to_ids(METRICX_EXTRA_ID_10_TOKEN))
+                    cand_vocab = int(getattr(cand_tok, "vocab_size", 0) or len(cand_tok))
+                    if cand_vocab >= 250000 and cand_extra_10 == METRICX_EXTRA_ID_10_ID:
+                        tok = cand_tok
+                        self.tokenizer_used = f"{tok_cand} (use_fast={use_fast})"
+                        break
+                    tok_errors.append(
+                        f"{tok_cand}(fast={use_fast}): vocab={cand_vocab}, extra_id_10={cand_extra_10}"
+                    )
+                except Exception as exc:
+                    tok_errors.append(f"{tok_cand}(fast={use_fast}): {exc}")
+            if tok is not None:
                 break
-            except Exception:
-                continue
         if tok is None:
-            raise RuntimeError(f"Could not load mT5 tokenizer from {model_name} or {tokenizer_name}")
+            raise RuntimeError(
+                f"Could not load valid 250k-vocab mT5 tokenizer mapping {METRICX_EXTRA_ID_10_TOKEN} -> "
+                f"{METRICX_EXTRA_ID_10_ID}. Attempts: {tok_errors}"
+            )
         self.tokenizer = tok
 
         extra_10_id = int(self.tokenizer.convert_tokens_to_ids(METRICX_EXTRA_ID_10_TOKEN))

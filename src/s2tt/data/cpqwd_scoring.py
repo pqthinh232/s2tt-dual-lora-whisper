@@ -27,8 +27,42 @@ import sacrebleu
 CJK_CHAR_RE = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
 WORD_TOKEN_RE = re.compile(r"\w+", flags=re.UNICODE)
 
+WHISPER_VI_HALLUCINATION_RE = re.compile(
+    r"(đăng\s*k[ýí]\s*(cho\s*)?kênh|ủng\s*hộ\s*kênh|bỏ\s*lỡ\s*(những|các)\s*video|"
+    r"lalaschool|ghiền\s*mì\s*gõ|amara\.org|"
+    r"nhấn\s*(vào\s*)?(nút\s*)?chuông|bật\s*chuông\s*thông\s*báo|"
+    r"hãy\s*like\s*(và|,)?\s*(share|chia\s*sẻ|subscribe|đăng\s*k[ýí])|"
+    r"cảm\s*ơn\s*các\s*bạn\s*đã\s*(xem|theo\s*dõi)\s*video|"
+    r"người\s*dịch\s*:|phụ\s*đề\s*(bởi|được\s*thực\s*hiện)|\bsub\s*by\b)",
+    flags=re.IGNORECASE,
+)
+
+WHISPER_EN_HALLUCINATION_RE = re.compile(
+    r"(subscribe\s+to\s+(the\s+|my\s+|our\s+|your\s+)?channel|"
+    r"support\s+(my|our|the|your)\s+channel|"
+    r"lalaschool|amara\.org|subtitles\s+by|captioned\s+by|"
+    r"miss\s+any\s+of\s+the\s+exciting\s+videos)",
+    flags=re.IGNORECASE,
+)
+
 METRICX_EXTRA_ID_10_TOKEN = "<extra_id_10>"
 METRICX_EXTRA_ID_10_ID = 250089
+
+
+def check_asr_hallucination(vi_asr: str | None, y_a: str | None = None, y_b: str | None = None) -> tuple[bool, str | None]:
+    """
+    Detect classic Whisper YouTube/subtitle boilerplate hallucinations that poison
+    text-anchored QE (where Whisper ASR hallucinates 'Hãy đăng ký kênh...' on real speech
+    and Teacher B faithfully translates it, causing MetricX-24 to score B~0.97 vs A~0.00).
+    Returns `(is_hallucinated, reason)`.
+    """
+    if vi_asr and WHISPER_VI_HALLUCINATION_RE.search(vi_asr):
+        return True, "vi_asr_youtube_boilerplate"
+    if y_b and WHISPER_EN_HALLUCINATION_RE.search(y_b):
+        return True, "en_teacher_b_youtube_boilerplate"
+    if y_a and WHISPER_EN_HALLUCINATION_RE.search(y_a):
+        return True, "en_teacher_a_youtube_boilerplate"
+    return False, None
 
 
 def extract_words(text: str | None) -> list[str]:
@@ -182,6 +216,10 @@ def evaluate_dual_teacher_sample(
     if len(extract_words(vi_clean)) < 2:
         return None, None, "rejected_short_vi_asr"
 
+    is_halluc, halluc_reason = check_asr_hallucination(vi_clean, y_a, y_b)
+    if is_halluc:
+        return None, None, f"rejected_asr_boilerplate({halluc_reason})"
+
     pass_a, reason_a = check_candidate_hard_filter(vi_clean, y_a)
     pass_b, reason_b = check_candidate_hard_filter(vi_clean, y_b)
 
@@ -201,6 +239,11 @@ def evaluate_dual_teacher_sample(
     if both_passed:
         winner = "A" if score_a >= score_b else "B"
         winner_qe_only = "A" if q_a >= q_b else "B"
+        # ASR-Anchor Mismatch Guard: if E2E Teacher A and ASR+MT Teacher B have near-zero
+        # cross-paradigm agreement (s_agree < 0.15) AND text-anchored QE scores A near zero
+        # (q_a < 0.15) while favoring B, vi_asr likely hallucinated off-audio.
+        if winner == "B" and s_agree < 0.15 and float(q_a) < 0.15:
+            return None, None, "rejected_asr_anchor_mismatch"
     elif pass_a:
         if float(q_a) < single_rescue_min_qe:
             return None, None, "rejected_single_a_low_qe"

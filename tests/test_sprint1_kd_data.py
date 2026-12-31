@@ -24,6 +24,7 @@ from s2tt.data.anti_leakage import (
 from s2tt.data.cpqwd_scoring import (
     METRICX_EXTRA_ID_10_ID,
     _DirectMT5SentencePieceTokenizer,
+    check_asr_hallucination,
     check_candidate_hard_filter,
     compute_composite_score,
     compute_cpqwd_soft_weight,
@@ -400,6 +401,44 @@ class TestSprint1KDDataPipeline(unittest.TestCase):
         self.assertEqual(padded["attention_mask"][0].tolist(), [1, 1, 0, 0])
         self.assertEqual(padded["input_ids"][1].tolist(), [10, 11, 12, 13])
         self.assertEqual(padded["attention_mask"][1].tolist(), [1, 1, 1, 1])
+
+    def test_asr_hallucination_and_anchor_mismatch_guard(self) -> None:
+        meta = {
+            "utterance_id": "doof_ferb_lsvsc_train_009342",
+            "audio_path": "/tmp/sample.flac",
+            "duration_sec": 8.94,
+            "source_dataset": "doof-ferb/LSVSC",
+            "dialect_region": "North",
+        }
+        # 1. Whisper YouTube boilerplate hallucination in vi_asr must be rejected from both CP-QWD & CP-CPO
+        is_h, r_h = check_asr_hallucination("Hãy đăng ký kênh để ủng hộ kênh của mình nhé.")
+        self.assertTrue(is_h)
+        self.assertEqual(r_h, "vi_asr_youtube_boilerplate")
+
+        cpqwd_yt, cpo_yt, st_yt = evaluate_dual_teacher_sample(
+            meta=meta,
+            vi_asr="Hãy đăng ký kênh để ủng hộ kênh của mình nhé.",
+            y_a="This morning, a suspected explosion of a gas pipeline occurred at the industrial complex.",
+            y_b="Please subscribe to the channel to support my channel.",
+            q_a=0.0,
+            q_b=0.976,
+        )
+        self.assertIsNone(cpqwd_yt)
+        self.assertIsNone(cpo_yt)
+        self.assertTrue(st_yt.startswith("rejected_asr_boilerplate"))
+
+        # 2. Unseen off-audio ASR hallucination (non-YouTube) caught by ASR-anchor mismatch guard
+        cpqwd_mm, cpo_mm, st_mm = evaluate_dual_teacher_sample(
+            meta=meta,
+            vi_asr="Xin chào tất cả mọi người đến với chương trình hôm nay.",
+            y_a="The provincial agricultural department announced severe flood damage across six coastal districts.",
+            y_b="Hello everyone and welcome to today's program.",
+            q_a=0.05,
+            q_b=0.95,
+        )
+        self.assertIsNone(cpqwd_mm)
+        self.assertIsNone(cpo_mm)
+        self.assertEqual(st_mm, "rejected_asr_anchor_mismatch")
 
 
 if __name__ == "__main__":

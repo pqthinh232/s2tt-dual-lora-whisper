@@ -169,9 +169,9 @@ def render_qualitative_markdown(samples: list[dict[str, Any]], qe_backend: str) 
             [
                 f"### [{idx:02d}] `{s['utterance_id']}` — *{s['inspection_bucket']}*",
                 f"- **Source / Dialect**: `{s['source_dataset']}` (`{s['dialect_region']}`, `{s['duration_sec']}s`)",
-                f"- **Vietnamese ASR (`PhoWhisper-large`)**: {s['vi_asr']}",
+                f"- **Vietnamese ASR**: {s['vi_asr']}",
                 f"- **Teacher A (`SeamlessM4T-v2`)** `[q_a={s['q_a']:.3f}, S_a={s['score_a']:.3f}, rep={s['rep_a']:.2f}, len_pen={s['len_pen_a']:.2f}]`: {s['en_teacher_a']}",
-                f"- **Teacher B (`PhoWhisper + Hy-MT3-30B`)** `[q_b={s['q_b']:.3f}, S_b={s['score_b']:.3f}, rep={s['rep_b']:.2f}, len_pen={s['len_pen_b']:.2f}]`: {s['en_teacher_b']}",
+                f"- **Teacher B (`Cascaded ASR + Hy-MT3-30B`)** `[q_b={s['q_b']:.3f}, S_b={s['score_b']:.3f}, rep={s['rep_b']:.2f}, len_pen={s['len_pen_b']:.2f}]`: {s['en_teacher_b']}",
                 f"- **Decision**: **Winner = `{s['winner']}`** (`qe_only={s['winner_qe_only']}`) | `s_agree={s['s_agree']:.3f}` | `w_i={s['sample_weight']:.3f}`",
                 "",
             ]
@@ -188,7 +188,8 @@ def render_stats_markdown(stats: dict[str, Any]) -> str:
         f"- **Input Joined Utterances**: `{stats['total_joined_utterances']}` (`{stats['total_joined_hours']:.2f}h`)",
         f"- **Retained `cpqwd_60h.jsonl`**: **`{stats['cpqwd_retained_count']}` utterances (`{stats['cpqwd_retained_hours']:.2f}h`)**",
         f"- **Retained `cpcpo_pairs_60h.jsonl`**: **`{stats['cpcpo_retained_count']}` preference pairs** (out of `{stats['cpcpo_eligible_before_cap']}` eligible with `margin >= {stats['cpo_min_margin']}` and `S(y_w) >= {stats['cpo_min_winner_score']}`)",
-        f"- **Teacher Win Split (`CP-QWD`)**: Teacher A (`SeamlessM4T-v2`) = **`{stats['teacher_a_win_pct']:.2f}%`** (`{stats['teacher_a_wins']}`) vs Teacher B (`PhoWhisper + Hy-MT3-30B`) = **`{stats['teacher_b_win_pct']:.2f}%`** (`{stats['teacher_b_wins']}`)",
+        f"- **Teacher Win Split (`CP-QWD`)**: Teacher A (`SeamlessM4T-v2`) = **`{stats['teacher_a_win_pct']:.2f}%`** (`{stats['teacher_a_wins']}`) vs Teacher B (`Cascaded ASR + Hy-MT3-30B`) = **`{stats['teacher_b_win_pct']:.2f}%`** (`{stats['teacher_b_wins']}`)",
+        f"- **ASR Hallucination & Anchor-Mismatch Guard Quarantined**: `{stats.get('quarantined_asr_hallucinations', 0)}` utterances (`{stats.get('quarantined_asr_hallucinations_pct', 0.0):.2f}%` of joined pool)",
         f"- **Anti-Reward-Hacking Flip Rate (`winner != winner_qe_only`)**: `{stats['faithfulness_flip_count']}` utterances (`{stats['faithfulness_flip_pct']:.2f}%`)",
         f"- **Soft Weight `w_i` Distribution**: `mean={w_dist['mean']:.3f}`, `p10={w_dist['p10']:.3f}`, `p25={w_dist['p25']:.3f}`, `median={w_dist['median']:.3f}`, `p75={w_dist['p75']:.3f}`, `p90={w_dist['p90']:.3f}`",
         "",
@@ -381,6 +382,12 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     b_wins = sum(1 for r in cpqwd_rows if r["winner"] == "B")
     flips = sum(1 for r in cpqwd_rows if r["winner"] != r["winner_qe_only"])
     n_ret = max(1, len(cpqwd_rows))
+    halluc_q = sum(
+        cnt
+        for k, cnt in status_counts.items()
+        if k.startswith("rejected_asr_boilerplate") or k == "rejected_asr_anchor_mismatch"
+    )
+    n_joined = max(1, len(joined))
 
     for reg_val in by_dialect.values():
         reg_val["hours"] = round(float(reg_val["hours"]), 3)
@@ -405,6 +412,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "teacher_b_win_pct": round(100.0 * b_wins / n_ret, 2),
         "faithfulness_flip_count": flips,
         "faithfulness_flip_pct": round(100.0 * flips / n_ret, 2),
+        "quarantined_asr_hallucinations": halluc_q,
+        "quarantined_asr_hallucinations_pct": round(100.0 * halluc_q / n_joined, 2),
         "cpcpo_eligible_before_cap": len(cpo_eligible),
         "cpcpo_retained_count": len(ranked_cpo),
         "cpcpo_a_over_b_count": sum(1 for p in ranked_cpo if p["source_pair"] == "A_over_B"),

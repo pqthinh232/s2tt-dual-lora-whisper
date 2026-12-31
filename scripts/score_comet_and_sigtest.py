@@ -478,7 +478,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     ]
 
     for bm_key, bm_title in [
-        ("fleurs_test", "FLEURS-test (`vi_vn -> en_us`, Human Gold OOD)"),
+        ("fleurs_test", "FLEURS-test (`vi_vn -> en_us`, Human Gold Multi-Domain Benchmark)"),
         ("vivos_test_unseen", "VIVOS-test Unseen (Zero Prompt Overlap)"),
     ]:
         bm = report.get("benchmarks", {}).get(bm_key, {})

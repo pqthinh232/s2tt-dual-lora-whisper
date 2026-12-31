@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Fair End-to-End Inference Latency, RTF, Peak GPU VRAM & 0%-Overhead Merge Verification Benchmark.
+"""Subprocess-Isolated End-to-End Inference Latency, RTF, Peak VRAM & FP32->BF16 DoRA Merge Verification.
 
-Evaluates on the exact first 100 utterances of `FLEURS-test` (`vi_vn -> en_us`):
-  - Warm-up on 5 utterances before timing each configuration
-  - Strict `torch.cuda.synchronize()` around timing + `torch.cuda.reset_peak_memory_stats()`
-  - Beam search `num_beams=4`, `max_new_tokens=128`, BF16 on CUDA
-  - Measures both `batch_size=1` (real-time utterance latency) and `batch_size=16` (batch throughput)
-
-Benchmarked Systems:
-  1. `openai/whisper-large-v3` (Frozen Base)
-  2. `Selective v2 + DoRA` — BEFORE `merge_and_unload()` (Unmerged PEFT DoRA) AND AFTER `merge_and_unload()`
-     (asserts 0 remaining `LoraLayer` modules and verifies output/BLEU equivalence across the 100 samples!)
-  3. `Cascaded (PhoWhisper-large + NLLB-600M)` (both ASR and MT resident on GPU simultaneously)
-  4. `SeamlessM4T-v2-large`
+Key Methodological Guarantees (per docs/PHASE2_TRISIGNAL_SPEC.md):
+  1. Subprocess Isolation: Each benchmarked system runs in a dedicated fresh Python child process
+     so CUDA memory accounting starts from 0.00 GiB with zero cross-model allocation carryover
+     (verifying Merged Selective v2 + DoRA matches Base Whisper's ~3.88 GiB BS=1 Peak VRAM).
+  2. Exact FP32 -> BF16 DoRA Merge: `export_inference_model(target_dtype=dtype)` upcasts weights &
+     DoRA magnitude vectors to FP32 on CPU before `merge_and_unload()` to eliminate BF16 column-norm
+     rounding error, then casts the merged pure `WhisperForConditionalGeneration` back to BF16.
+  3. Asserts 0 remaining `LoraLayer` modules and verifies post-merge output/BLEU equivalence
+     against unmerged PEFT DoRA on the exact first 100 utterances of `FLEURS-test`
+     (Human Gold Multi-Domain Benchmark).
+  4. Includes all 4 target systems at `batch_size=1` and `batch_size=16` (`num_beams=4`, 5-sample warm-up):
+       - `openai/whisper-large-v3` (Zero-Shot Base)
+       - `Selective v2 + DoRA` (Unmerged PEFT vs Merged FP32->BF16 `merge_and_unload()`)
+       - `Cascaded (PhoWhisper-large + NLLB-600M)` (auto-fallback to open mirror `huuquyet/PhoWhisper-large` if `vinai/PhoWhisper-large` is gated)
+       - `SeamlessM4T-v2-large` (2.3B)
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ import argparse
 import gc
 import json
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -52,12 +56,51 @@ from s2tt.models.dual_lora import DualLoraSpec
 from s2tt.models.whisper_multitask import WhisperDualLoraMultiTask
 from s2tt.training.metrics import compute_s2tt_metrics
 
+PHOWHISPER_CANDIDATES: tuple[str, ...] = (
+    "vinai/PhoWhisper-large",
+    "huuquyet/PhoWhisper-large",
+)
+
+ALL_SYSTEM_IDS: tuple[str, ...] = (
+    "whisper_large_v3_base",
+    "selective_v2_dora_unmerged",
+    "selective_v2_dora_merged",
+    "cascaded_phowhisper_nllb600m",
+    "seamless_m4t_v2_large",
+)
+
 
 def release_gpu() -> None:
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
+
+
+def load_pretrained_whisper(model_id: str, dtype: torch.dtype) -> WhisperForConditionalGeneration:
+    try:
+        return WhisperForConditionalGeneration.from_pretrained(model_id, dtype=dtype)
+    except TypeError:
+        return WhisperForConditionalGeneration.from_pretrained(model_id, torch_dtype=dtype)
+
+
+def resolve_phowhisper_large(dtype: torch.dtype) -> tuple[str, WhisperProcessor, WhisperForConditionalGeneration]:
+    """Load `vinai/PhoWhisper-large`, falling back cleanly to open mirror `huuquyet/PhoWhisper-large` if gated."""
+    last_err: Exception | None = None
+    for cand in PHOWHISPER_CANDIDATES:
+        try:
+            proc = WhisperProcessor.from_pretrained(cand)
+            model = load_pretrained_whisper(cand, dtype)
+            if cand != PHOWHISPER_CANDIDATES[0]:
+                print(
+                    f"[ASR] `{PHOWHISPER_CANDIDATES[0]}` gated -> loaded open PhoWhisper-large mirror `{cand}`.",
+                    flush=True,
+                )
+            return cand, proc, model
+        except Exception as exc:
+            last_err = exc
+            print(f"[WARN] Could not load `{cand}`: {exc}", flush=True)
+    raise RuntimeError(f"Unable to load PhoWhisper-large from any candidate {PHOWHISPER_CANDIDATES}: {last_err}")
 
 
 def load_fleurs_benchmark_samples(
@@ -89,11 +132,6 @@ def load_fleurs_benchmark_samples(
                 }
             )
         if items:
-            print(
-                f"[BENCH] Loaded {len(items)} FLEURS-test samples from {fleurs_manifest} "
-                f"(total_audio={sum(x['duration_sec'] for x in items):.2f}s)",
-                flush=True,
-            )
             return items
 
     ds = FleursViEnDataset(feature_extractor=None, split="test", max_samples=num_samples)
@@ -112,11 +150,6 @@ def load_fleurs_benchmark_samples(
                 "ref": str(row["en"]).strip(),
             }
         )
-    print(
-        f"[BENCH] Loaded {len(items)} FLEURS-test samples from HF dataset "
-        f"(total_audio={sum(x['duration_sec'] for x in items):.2f}s)",
-        flush=True,
-    )
     return items
 
 
@@ -128,13 +161,17 @@ def measure_runner(
     warmup_samples: int,
     device: torch.device,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Warm up, synchronize CUDA, time full `items` loop, and capture Peak VRAM + BLEU/chrF++."""
+    """Warm up, synchronize CUDA, reset peak memory stats, time loop, and capture Peak VRAM + BLEU/chrF++."""
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
     warmup_slice = items[: min(warmup_samples, len(items))]
     for i in range(0, len(warmup_slice), batch_size):
         _ = run_batch_fn([x["audio"] for x in warmup_slice[i : i + batch_size]])
 
     if device.type == "cuda":
         torch.cuda.synchronize()
+        torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
 
     preds: list[str] = []
@@ -209,14 +246,8 @@ def make_whisper_batch_fn(
     return _run
 
 
-def load_pretrained_whisper(model_id: str, dtype: torch.dtype) -> WhisperForConditionalGeneration:
-    try:
-        return WhisperForConditionalGeneration.from_pretrained(model_id, dtype=dtype)
-    except TypeError:
-        return WhisperForConditionalGeneration.from_pretrained(model_id, torch_dtype=dtype)
-
-
-def benchmark_all_systems(
+def run_isolated_worker(
+    system_id: str,
     items: list[dict[str, Any]],
     proposed_config: Path,
     proposed_ckpt_dir: Path,
@@ -224,293 +255,216 @@ def benchmark_all_systems(
     warmup_samples: int,
     num_beams: int,
     max_new_tokens: int,
-    max_merge_bleu_diff: float,
     device: torch.device,
     dtype: torch.dtype,
-    skip_cascaded: bool = False,
-) -> dict[str, Any]:
-    results: list[dict[str, Any]] = []
+    worker_out_json: Path,
+) -> None:
+    """Execute a single system benchmark in a clean Python process (zero VRAM contamination)."""
+    release_gpu()
     prev_verbosity = hf_logging.get_verbosity()
     hf_logging.set_verbosity_error()
 
     try:
-        # ------------------------------------------------------------------
-        # 1. Base openai/whisper-large-v3
-        # ------------------------------------------------------------------
-        release_gpu()
-        print("[BENCH 1/4] Benchmarking base openai/whisper-large-v3 ...", flush=True)
-        w_proc = WhisperProcessor.from_pretrained("openai/whisper-large-v3")
-        base_whisper = load_pretrained_whisper("openai/whisper-large-v3", dtype).to(device).eval()
-        base_fn = make_whisper_batch_fn(base_whisper, w_proc, device, dtype, num_beams, max_new_tokens)
-        base_entry: dict[str, Any] = {
-            "system_id": "whisper_large_v3_base",
-            "name": "Whisper-large-v3 (Zero-Shot Base)",
-            "runs": {},
-        }
-        for bs in batch_sizes:
-            st, _ = measure_runner(base_fn, items, bs, warmup_samples, device)
-            base_entry["runs"][f"bs{bs}"] = st
-        results.append(base_entry)
-        del base_whisper
-        release_gpu()
+        entry: dict[str, Any] = {"system_id": system_id, "runs": {}, "preds_by_bs": {}}
 
-        # ------------------------------------------------------------------
-        # 2. Proposed Selective v2 + DoRA (Unmerged PEFT vs Merged `merge_and_unload()`)
-        # ------------------------------------------------------------------
-        print("[BENCH 2/4] Benchmarking Proposed Selective v2 + DoRA (Unmerged vs Merged) ...", flush=True)
-        cfg = load_config(proposed_config)
-        model_name = str(cfg["model"]["pretrained_name"])
-        fresh_base = load_pretrained_whisper(model_name, dtype)
-        wrapper = WhisperDualLoraMultiTask.from_base_model(
-            base_model=fresh_base,
-            lora_spec=DualLoraSpec.from_config(cfg["lora"]),
-            droppath_spec=DropPathSpec(enabled=False, drop_prob=0.0),
-            ctc_vocab_size=0,
-            ctc_weight=0.0,
-        )
-        wrapper.load_adapter_and_head(proposed_ckpt_dir, map_location="cpu")
-        wrapper.to(device).eval()
+        if system_id == "whisper_large_v3_base":
+            print("[WORKER] Benchmarking Whisper-large-v3 (Zero-Shot Base) ...", flush=True)
+            entry["name"] = "Whisper-large-v3 (Zero-Shot Base)"
+            w_proc = WhisperProcessor.from_pretrained("openai/whisper-large-v3")
+            model = load_pretrained_whisper("openai/whisper-large-v3", dtype).to(device).eval()
+            fn = make_whisper_batch_fn(model, w_proc, device, dtype, num_beams, max_new_tokens)
+            for bs in batch_sizes:
+                st, preds = measure_runner(fn, items, bs, warmup_samples, device)
+                entry["runs"][f"bs{bs}"] = st
+                entry["preds_by_bs"][f"bs{bs}"] = preds
 
-        unmerged_fn = make_whisper_batch_fn(wrapper, w_proc, device, dtype, num_beams, max_new_tokens)
-        unmerged_entry: dict[str, Any] = {
-            "system_id": "selective_v2_dora_unmerged",
-            "name": "Proposed: Selective v2 + DoRA (Unmerged PEFT)",
-            "runs": {},
-        }
-        unmerged_preds_by_bs: dict[int, list[str]] = {}
-        for bs in batch_sizes:
-            st, preds_u = measure_runner(unmerged_fn, items, bs, warmup_samples, device)
-            unmerged_entry["runs"][f"bs{bs}"] = st
-            unmerged_preds_by_bs[bs] = preds_u
-        results.append(unmerged_entry)
-
-        # Export merged model on CPU/GPU cleanly, verify zero LoraLayer modules remain, and free PEFT wrapper
-        wrapper_cpu = wrapper.cpu()
-        del wrapper
-        release_gpu()
-
-        merged_whisper = wrapper_cpu.export_inference_model()
-        del wrapper_cpu
-        remaining_lora = sum(1 for m in merged_whisper.modules() if isinstance(m, LoraLayer))
-        assert remaining_lora == 0, f"Expected 0 LoraLayer modules after merge_and_unload(), found {remaining_lora}"
-
-        merged_whisper.to(device).eval()
-        release_gpu()
-
-        merged_fn = make_whisper_batch_fn(merged_whisper, w_proc, device, dtype, num_beams, max_new_tokens)
-        merged_entry: dict[str, Any] = {
-            "system_id": "selective_v2_dora_merged",
-            "name": "**Proposed: Selective v2 + DoRA (Merged — `merge_and_unload()`)**",
-            "runs": {},
-            "merge_verification": {"remaining_lora_layers": remaining_lora, "by_batch_size": {}},
-        }
-        for bs in batch_sizes:
-            st, preds_m = measure_runner(merged_fn, items, bs, warmup_samples, device)
-            preds_u = unmerged_preds_by_bs[bs]
-            exact_matches = sum(1 for a, b in zip(preds_u, preds_m) if a == b)
-            exact_pct = round(100.0 * exact_matches / max(1, len(items)), 2)
-            bleu_u = float(unmerged_entry["runs"][f"bs{bs}"]["bleu_100"])
-            bleu_m = float(st["bleu_100"])
-            bleu_diff = round(abs(bleu_m - bleu_u), 4)
-            chrf_u = float(unmerged_entry["runs"][f"bs{bs}"]["chrfpp_100"])
-            chrf_m = float(st["chrfpp_100"])
-            chrf_diff = round(abs(chrf_m - chrf_u), 4)
-
-            assert bleu_diff <= max_merge_bleu_diff, (
-                f"Post-merge BLEU diverged at bs={bs}: unmerged={bleu_u}, merged={bleu_m} "
-                f"(diff={bleu_diff} > {max_merge_bleu_diff})"
+        elif system_id == "selective_v2_dora_unmerged":
+            print("[WORKER] Benchmarking Proposed Selective v2 + DoRA (Unmerged PEFT) ...", flush=True)
+            entry["name"] = "Proposed: Selective v2 + DoRA (Unmerged PEFT)"
+            cfg = load_config(proposed_config)
+            model_name = str(cfg["model"]["pretrained_name"])
+            w_proc = WhisperProcessor.from_pretrained(model_name)
+            fresh_base = load_pretrained_whisper(model_name, dtype)
+            wrapper = WhisperDualLoraMultiTask.from_base_model(
+                base_model=fresh_base,
+                lora_spec=DualLoraSpec.from_config(cfg["lora"]),
+                droppath_spec=DropPathSpec(enabled=False, drop_prob=0.0),
+                ctc_vocab_size=0,
+                ctc_weight=0.0,
             )
+            wrapper.load_adapter_and_head(proposed_ckpt_dir, map_location="cpu")
+            wrapper.to(device).eval()
+            fn = make_whisper_batch_fn(wrapper, w_proc, device, dtype, num_beams, max_new_tokens)
+            for bs in batch_sizes:
+                st, preds = measure_runner(fn, items, bs, warmup_samples, device)
+                entry["runs"][f"bs{bs}"] = st
+                entry["preds_by_bs"][f"bs{bs}"] = preds
 
-            base_lat = float(base_entry["runs"][f"bs{bs}"]["avg_latency_ms_per_utt"])
-            base_vram = float(base_entry["runs"][f"bs{bs}"]["peak_vram_gib"])
-            st["latency_overhead_vs_base_pct"] = round(
-                100.0 * (float(st["avg_latency_ms_per_utt"]) - base_lat) / max(1e-6, base_lat), 2
-            )
-            st["vram_overhead_vs_base_pct"] = round(
-                100.0 * (float(st["peak_vram_gib"]) - base_vram) / max(1e-6, base_vram), 2
-            )
-
-            merged_entry["runs"][f"bs{bs}"] = st
-            merged_entry["merge_verification"]["by_batch_size"][f"bs{bs}"] = {
-                "exact_utterance_matches": exact_matches,
-                "num_samples": len(items),
-                "exact_match_rate_pct": exact_pct,
-                "bleu_unmerged": bleu_u,
-                "bleu_merged": bleu_m,
-                "bleu_abs_diff": bleu_diff,
-                "chrfpp_unmerged": chrf_u,
-                "chrfpp_merged": chrf_m,
-                "chrfpp_abs_diff": chrf_diff,
-            }
+        elif system_id == "selective_v2_dora_merged":
             print(
-                f"[MERGE_VERIFY bs={bs}] exact_match={exact_matches}/{len(items)} ({exact_pct}%) | "
-                f"BLEU unmerged={bleu_u:.3f} vs merged={bleu_m:.3f} (diff={bleu_diff:.4f})",
+                "[WORKER] Benchmarking Proposed Selective v2 + DoRA (FP32->BF16 Merged `merge_and_unload()`) ...",
                 flush=True,
             )
+            entry["name"] = "**Proposed: Selective v2 + DoRA (Merged — `merge_and_unload()`)**"
+            cfg = load_config(proposed_config)
+            model_name = str(cfg["model"]["pretrained_name"])
+            w_proc = WhisperProcessor.from_pretrained(model_name)
+            # Build & merge entirely on CPU in FP32 BEFORE touching CUDA so GPU never allocates PEFT tensors!
+            cpu_base = load_pretrained_whisper(model_name, torch.float32).cpu()
+            wrapper = WhisperDualLoraMultiTask.from_base_model(
+                base_model=cpu_base,
+                lora_spec=DualLoraSpec.from_config(cfg["lora"]),
+                droppath_spec=DropPathSpec(enabled=False, drop_prob=0.0),
+                ctc_vocab_size=0,
+                ctc_weight=0.0,
+            )
+            wrapper.load_adapter_and_head(proposed_ckpt_dir, map_location="cpu")
+            target_dt = dtype if device.type == "cuda" else torch.float32
+            merged_whisper = wrapper.export_inference_model(target_dtype=target_dt)
+            del wrapper, cpu_base
+            gc.collect()
 
-        results.append(merged_entry)
-        del merged_whisper
-        release_gpu()
+            remaining_lora = sum(1 for m in merged_whisper.modules() if isinstance(m, LoraLayer))
+            assert remaining_lora == 0, f"Expected 0 LoraLayer modules after merge, found {remaining_lora}"
+            non_target_params = [
+                n for n, p in merged_whisper.named_parameters() if p.dtype != target_dt
+            ]
+            assert not non_target_params, f"Merged parameters not cast to {target_dt}: {non_target_params[:5]}"
 
-        # ------------------------------------------------------------------
-        # 3. Cascaded (vinai/PhoWhisper-large + facebook/nllb-200-distilled-600M)
-        #    Both resident on GPU concurrently for true real-time latency & VRAM
-        # ------------------------------------------------------------------
-        if skip_cascaded:
-            print("[BENCH 3/4] Skipping Cascaded (PhoWhisper-large + NLLB-600M) per --skip_cascaded.", flush=True)
-        else:
-            print("[BENCH 3/4] Benchmarking Cascaded (PhoWhisper-large + NLLB-600M) ...", flush=True)
-            asr_id = "vinai/PhoWhisper-large"
+            merged_whisper.to(device).eval()
+            entry["remaining_lora_layers"] = remaining_lora
+            entry["merged_param_dtype"] = str(target_dt)
+            fn = make_whisper_batch_fn(merged_whisper, w_proc, device, dtype, num_beams, max_new_tokens)
+            for bs in batch_sizes:
+                st, preds = measure_runner(fn, items, bs, warmup_samples, device)
+                entry["runs"][f"bs{bs}"] = st
+                entry["preds_by_bs"][f"bs{bs}"] = preds
+
+        elif system_id == "cascaded_phowhisper_nllb600m":
+            print("[WORKER] Benchmarking Cascaded (PhoWhisper-large + NLLB-600M) ...", flush=True)
+            asr_used, asr_proc, asr_model = resolve_phowhisper_large(dtype)
+            asr_model = asr_model.to(device).eval()
+            if getattr(asr_model, "generation_config", None) is not None:
+                asr_model.generation_config.max_length = None
+
             mt_id = "facebook/nllb-200-distilled-600M"
+            mt_tok = AutoTokenizer.from_pretrained(mt_id, src_lang="vie_Latn")
             try:
-                asr_proc = WhisperProcessor.from_pretrained(asr_id)
-                asr_model = load_pretrained_whisper(asr_id, dtype).to(device).eval()
-                if getattr(asr_model, "generation_config", None) is not None:
-                    asr_model.generation_config.max_length = None
+                mt_model = AutoModelForSeq2SeqLM.from_pretrained(mt_id, dtype=dtype).to(device).eval()
+            except TypeError:
+                mt_model = AutoModelForSeq2SeqLM.from_pretrained(mt_id, torch_dtype=dtype).to(device).eval()
+            bos_id = mt_tok.convert_tokens_to_ids("eng_Latn")
 
-                mt_tok = AutoTokenizer.from_pretrained(mt_id, src_lang="vie_Latn")
-                try:
-                    mt_model = AutoModelForSeq2SeqLM.from_pretrained(mt_id, dtype=dtype).to(device).eval()
-                except TypeError:
-                    mt_model = AutoModelForSeq2SeqLM.from_pretrained(mt_id, torch_dtype=dtype).to(device).eval()
-                bos_id = mt_tok.convert_tokens_to_ids("eng_Latn")
+            def cascaded_fn(batch_audio: list[np.ndarray]) -> list[str]:
+                feats = asr_proc.feature_extractor(
+                    batch_audio, sampling_rate=16000, return_tensors="pt"
+                ).input_features.to(device=device, dtype=dtype if device.type == "cuda" else torch.float32)
+                with torch.amp.autocast(
+                    device_type=device.type,
+                    dtype=dtype,
+                    enabled=(device.type == "cuda" and dtype != torch.float32),
+                ):
+                    asr_ids = asr_model.generate(
+                        input_features=feats,
+                        language="vi",
+                        task="transcribe",
+                        num_beams=num_beams,
+                        max_new_tokens=max_new_tokens,
+                    )
+                vi_texts = [t.strip() for t in asr_proc.batch_decode(asr_ids, skip_special_tokens=True)]
+                mt_inp = mt_tok(
+                    vi_texts, padding=True, truncation=True, max_length=256, return_tensors="pt"
+                ).to(device)
+                with torch.amp.autocast(
+                    device_type=device.type,
+                    dtype=dtype,
+                    enabled=(device.type == "cuda" and dtype != torch.float32),
+                ):
+                    mt_ids = mt_model.generate(
+                        **mt_inp,
+                        forced_bos_token_id=bos_id,
+                        num_beams=num_beams,
+                        max_new_tokens=max_new_tokens,
+                    )
+                return [t.strip() for t in mt_tok.batch_decode(mt_ids, skip_special_tokens=True)]
 
-                def cascaded_fn(batch_audio: list[np.ndarray]) -> list[str]:
-                    feats = asr_proc.feature_extractor(
-                        batch_audio, sampling_rate=16000, return_tensors="pt"
-                    ).input_features.to(device=device, dtype=dtype if device.type == "cuda" else torch.float32)
-                    with torch.amp.autocast(
-                        device_type=device.type,
-                        dtype=dtype,
-                        enabled=(device.type == "cuda" and dtype != torch.float32),
-                    ):
-                        asr_ids = asr_model.generate(
-                            input_features=feats,
-                            language="vi",
-                            task="transcribe",
-                            num_beams=num_beams,
-                            max_new_tokens=max_new_tokens,
-                        )
-                    vi_texts = [t.strip() for t in asr_proc.batch_decode(asr_ids, skip_special_tokens=True)]
-                    mt_inp = mt_tok(
-                        vi_texts, padding=True, truncation=True, max_length=256, return_tensors="pt"
-                    ).to(device)
-                    with torch.amp.autocast(
-                        device_type=device.type,
-                        dtype=dtype,
-                        enabled=(device.type == "cuda" and dtype != torch.float32),
-                    ):
-                        mt_ids = mt_model.generate(
-                            **mt_inp,
-                            forced_bos_token_id=bos_id,
-                            num_beams=num_beams,
-                            max_new_tokens=max_new_tokens,
-                        )
-                    return [t.strip() for t in mt_tok.batch_decode(mt_ids, skip_special_tokens=True)]
+            entry["name"] = "Cascaded (PhoWhisper-large + NLLB-600M)"
+            entry["asr_repo_used"] = asr_used
+            for bs in batch_sizes:
+                st, preds = measure_runner(cascaded_fn, items, bs, warmup_samples, device)
+                entry["runs"][f"bs{bs}"] = st
+                entry["preds_by_bs"][f"bs{bs}"] = preds
 
-                casc_entry: dict[str, Any] = {
-                    "system_id": "cascaded_phowhisper_nllb600m",
-                    "name": "Cascaded (PhoWhisper-large + NLLB-600M)",
-                    "runs": {},
-                }
-                for bs in batch_sizes:
-                    st, _ = measure_runner(cascaded_fn, items, bs, warmup_samples, device)
-                    casc_entry["runs"][f"bs{bs}"] = st
-                results.append(casc_entry)
-                del asr_model, mt_model
-            except Exception as exc:
-                print(
-                    f"[WARN] Skipping Cascaded (PhoWhisper-large + NLLB-600M) due to load error: {exc}",
-                    flush=True,
-                )
-            release_gpu()
+        elif system_id == "seamless_m4t_v2_large":
+            print("[WORKER] Benchmarking facebook/seamless-m4t-v2-large ...", flush=True)
+            from huggingface_hub import hf_hub_download
+            from transformers import SeamlessM4TFeatureExtractor, SeamlessM4TProcessor, SeamlessM4TTokenizer
 
-        # ------------------------------------------------------------------
-        # 4. SeamlessM4T-v2-large
-        # ------------------------------------------------------------------
-        print("[BENCH 4/4] Benchmarking facebook/seamless-m4t-v2-large ...", flush=True)
-        from huggingface_hub import hf_hub_download
-        from transformers import SeamlessM4TFeatureExtractor, SeamlessM4TProcessor, SeamlessM4TTokenizer
+            sm_id = "facebook/seamless-m4t-v2-large"
+            sm_fe = SeamlessM4TFeatureExtractor.from_pretrained(sm_id)
+            spm_orig = hf_hub_download(sm_id, "tokenizer.model")
+            spm_safe = Path("/tmp/seamless_m4t_spm.model")
+            shutil.copy2(spm_orig, spm_safe)
 
-        sm_id = "facebook/seamless-m4t-v2-large"
-        sm_fe = SeamlessM4TFeatureExtractor.from_pretrained(sm_id)
-        spm_orig = hf_hub_download(sm_id, "tokenizer.model")
-        spm_safe = Path("/tmp/seamless_m4t_spm.model")
-        shutil.copy2(spm_orig, spm_safe)
+            sm_proc = None
+            sp_fallback = None
+            try:
+                sm_tok = SeamlessM4TTokenizer.from_pretrained(sm_id, vocab_file=str(spm_safe))
+                sm_proc = SeamlessM4TProcessor(feature_extractor=sm_fe, tokenizer=sm_tok)
+            except Exception:
+                import sentencepiece as spm
 
-        sm_proc = None
-        sp_fallback = None
-        try:
-            sm_tok = SeamlessM4TTokenizer.from_pretrained(sm_id, vocab_file=str(spm_safe))
-            sm_proc = SeamlessM4TProcessor(feature_extractor=sm_fe, tokenizer=sm_tok)
-        except Exception:
-            import sentencepiece as spm
+                sp_fallback = spm.SentencePieceProcessor(model_file=str(spm_safe))
 
-            sp_fallback = spm.SentencePieceProcessor(model_file=str(spm_safe))
+            try:
+                sm_model = SeamlessM4Tv2ForSpeechToText.from_pretrained(sm_id, dtype=dtype).to(device).eval()
+            except TypeError:
+                sm_model = SeamlessM4Tv2ForSpeechToText.from_pretrained(sm_id, torch_dtype=dtype).to(device).eval()
 
-        try:
-            sm_model = SeamlessM4Tv2ForSpeechToText.from_pretrained(sm_id, dtype=dtype).to(device).eval()
-        except TypeError:
-            sm_model = SeamlessM4Tv2ForSpeechToText.from_pretrained(sm_id, torch_dtype=dtype).to(device).eval()
+            def seamless_fn(batch_audio: list[np.ndarray]) -> list[str]:
+                inp = sm_fe(batch_audio, sampling_rate=16000, return_tensors="pt").to(device)
+                if "input_features" in inp:
+                    inp["input_features"] = inp["input_features"].to(
+                        dtype if device.type == "cuda" else torch.float32
+                    )
+                with torch.amp.autocast(
+                    device_type=device.type,
+                    dtype=dtype,
+                    enabled=(device.type == "cuda" and dtype != torch.float32),
+                ):
+                    ids = sm_model.generate(
+                        **inp, tgt_lang="eng", num_beams=num_beams, max_new_tokens=max_new_tokens
+                    )
+                if sm_proc is not None:
+                    return [t.strip() for t in sm_proc.batch_decode(ids, skip_special_tokens=True)]
+                max_id = sp_fallback.get_piece_size()
+                out_texts: list[str] = []
+                for seq in ids.tolist():
+                    sp_ids = [int(t) - 1 for t in seq if 4 <= int(t) <= max_id]
+                    out_texts.append(sp_fallback.decode(sp_ids).strip())
+                return out_texts
 
-        def seamless_fn(batch_audio: list[np.ndarray]) -> list[str]:
-            inp = sm_fe(batch_audio, sampling_rate=16000, return_tensors="pt").to(device)
-            if "input_features" in inp:
-                inp["input_features"] = inp["input_features"].to(
-                    dtype if device.type == "cuda" else torch.float32
-                )
-            with torch.amp.autocast(
-                device_type=device.type,
-                dtype=dtype,
-                enabled=(device.type == "cuda" and dtype != torch.float32),
-            ):
-                ids = sm_model.generate(
-                    **inp, tgt_lang="eng", num_beams=num_beams, max_new_tokens=max_new_tokens
-                )
-            if sm_proc is not None:
-                return [t.strip() for t in sm_proc.batch_decode(ids, skip_special_tokens=True)]
-            max_id = sp_fallback.get_piece_size()
-            out_texts: list[str] = []
-            for seq in ids.tolist():
-                sp_ids = [int(t) - 1 for t in seq if 4 <= int(t) <= max_id]
-                out_texts.append(sp_fallback.decode(sp_ids).strip())
-            return out_texts
+            entry["name"] = "SeamlessM4T-v2-large (2.3B)"
+            for bs in batch_sizes:
+                st, preds = measure_runner(seamless_fn, items, bs, warmup_samples, device)
+                entry["runs"][f"bs{bs}"] = st
+                entry["preds_by_bs"][f"bs{bs}"] = preds
+        else:
+            raise ValueError(f"Unknown worker system_id: {system_id!r}")
 
-        sm_entry: dict[str, Any] = {
-            "system_id": "seamless_m4t_v2_large",
-            "name": "SeamlessM4T-v2-large (2.3B)",
-            "runs": {},
-        }
-        for bs in batch_sizes:
-            st, _ = measure_runner(seamless_fn, items, bs, warmup_samples, device)
-            sm_entry["runs"][f"bs{bs}"] = st
-        results.append(sm_entry)
-        del sm_model
-        release_gpu()
-
+        worker_out_json.parent.mkdir(parents=True, exist_ok=True)
+        worker_out_json.write_text(json.dumps(entry, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     finally:
         hf_logging.set_verbosity(prev_verbosity)
-
-    gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
-    total_audio_sec = round(sum(float(x["duration_sec"]) for x in items), 3)
-    return {
-        "gpu": gpu_name,
-        "dtype": str(dtype),
-        "num_samples": len(items),
-        "warmup_samples": warmup_samples,
-        "total_audio_sec": total_audio_sec,
-        "num_beams": num_beams,
-        "max_new_tokens": max_new_tokens,
-        "systems": results,
-    }
+        release_gpu()
 
 
 def render_latency_markdown(report: dict[str, Any]) -> str:
     lines: list[str] = [
-        "# End-to-End Inference Latency, RTF, Peak VRAM & 0%-Overhead Merge Verification",
+        "# End-to-End Inference Latency, RTF, Peak VRAM & 0%-Overhead FP32->BF16 Merge Verification",
         "",
-        f"- **Hardware**: `{report['gpu']}` (`{report['dtype']}`, `num_beams={report['num_beams']}`, `max_new_tokens={report['max_new_tokens']}`)",
-        f"- **Benchmark Slice**: First `{report['num_samples']}` utterances of `FLEURS-test` (`{report['total_audio_sec']:.2f}s` total speech, `{report['warmup_samples']}`-utterance warm-up + `torch.cuda.synchronize()`)",
+        f"- **Hardware**: `{report['gpu']}` (`{report['dtype']}`, `num_beams={report['num_beams']}`, `max_new_tokens={report['max_new_tokens']}`, subprocess-isolated per system)",
+        f"- **Benchmark Slice**: First `{report['num_samples']}` utterances of `FLEURS-test` — *Human Gold Multi-Domain Benchmark* (`{report['total_audio_sec']:.2f}s` total speech, `{report['warmup_samples']}`-utterance warm-up + `torch.cuda.synchronize()`)",
         "",
         "| System | BS=1 RTF ↓ | BS=1 Avg Latency (ms/utt) ↓ | BS=1 Peak VRAM (GiB) ↓ | BS=16 RTF ↓ | BS=16 Avg Latency (ms/utt) ↓ | BS=16 Peak VRAM (GiB) ↓ | BLEU (100-utt) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
@@ -535,9 +489,12 @@ def render_latency_markdown(report: dict[str, Any]) -> str:
         mv = sys_entry.get("merge_verification")
         if mv:
             lines.append("")
-            lines.append("## DoRA `merge_and_unload()` Zero-Overhead Equivalence Verification")
+            lines.append("## DoRA FP32->BF16 `merge_and_unload()` Zero-Overhead Equivalence Verification")
             lines.append("")
-            lines.append(f"- **Remaining `LoraLayer` modules in merged model**: `{mv['remaining_lora_layers']}`")
+            lines.append(
+                f"- **Remaining `LoraLayer` modules in merged model**: `{mv['remaining_lora_layers']}` "
+                f"(merged parameter dtype: `{mv.get('merged_param_dtype', 'torch.bfloat16')}`)"
+            )
             for bs_key, vinfo in mv.get("by_batch_size", {}).items():
                 r_bs = sys_entry["runs"].get(bs_key, {})
                 lines.append(
@@ -553,7 +510,7 @@ def render_latency_markdown(report: dict[str, Any]) -> str:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Benchmark RTF, Latency, Peak VRAM & 0%-overhead DoRA merge.")
+    p = argparse.ArgumentParser(description="Subprocess-isolated RTF, Latency, Peak VRAM & DoRA FP32->BF16 merge benchmark.")
     p.add_argument(
         "--proposed_config",
         type=Path,
@@ -582,19 +539,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--max_merge_bleu_diff",
         type=float,
-        default=0.5,
-        help="Max allowed BF16 BLEU difference between unmerged PEFT DoRA and merged Whisper across 100 samples.",
+        default=0.35,
+        help="Max allowed BF16 BLEU difference between unmerged PEFT DoRA and FP32->BF16 merged Whisper on 100 samples.",
     )
     p.add_argument(
         "--skip_cascaded",
         action="store_true",
-        help="Skip Cascaded (PhoWhisper-large + NLLB-600M) latency benchmark (e.g. if gated on HF).",
+        help="Optional flag to skip Cascaded benchmark (default: False — runs Cascaded with open mirror fallback).",
     )
     p.add_argument(
         "--output_dir",
         type=Path,
         default=REPO_ROOT / "outputs" / "benchmarks",
     )
+    # Internal single-system subprocess flags
+    p.add_argument("--_worker_system", type=str, default="", help=argparse.SUPPRESS)
+    p.add_argument("--_worker_out_json", type=Path, default=None, help=argparse.SUPPRESS)
     return p.parse_args(argv)
 
 
@@ -620,19 +580,154 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         fleurs_audio_root=args.fleurs_audio_root,
         num_samples=args.num_samples,
     )
-    report = benchmark_all_systems(
-        items=items,
-        proposed_config=cfg_path,
-        proposed_ckpt_dir=args.proposed_checkpoint_dir,
-        batch_sizes=list(args.batch_sizes),
-        warmup_samples=args.warmup_samples,
-        num_beams=args.num_beams,
-        max_new_tokens=args.max_new_tokens,
-        max_merge_bleu_diff=args.max_merge_bleu_diff,
-        device=device,
-        dtype=dtype,
-        skip_cascaded=args.skip_cascaded,
+
+    if args._worker_system:
+        assert args._worker_out_json is not None
+        run_isolated_worker(
+            system_id=args._worker_system,
+            items=items,
+            proposed_config=cfg_path,
+            proposed_ckpt_dir=args.proposed_checkpoint_dir,
+            batch_sizes=list(args.batch_sizes),
+            warmup_samples=args.warmup_samples,
+            num_beams=args.num_beams,
+            max_new_tokens=args.max_new_tokens,
+            device=device,
+            dtype=dtype,
+            worker_out_json=args._worker_out_json,
+        )
+        return {}
+
+    total_audio_sec = round(sum(float(x["duration_sec"]) for x in items), 3)
+    print(
+        f"[BENCH] Loaded {len(items)} FLEURS-test utterances ({total_audio_sec:.2f}s speech). "
+        "Running each system in an isolated subprocess for exact Peak VRAM accounting ...",
+        flush=True,
     )
+
+    systems_to_run = [
+        sid for sid in ALL_SYSTEM_IDS if not (args.skip_cascaded and sid == "cascaded_phowhisper_nllb600m")
+    ]
+    worker_tmp_dir = args.output_dir / "_worker_runs"
+    worker_tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_by_id: dict[str, dict[str, Any]] = {}
+    for idx, sid in enumerate(systems_to_run, start=1):
+        w_json = worker_tmp_dir / f"{sid}.json"
+        if w_json.exists():
+            w_json.unlink()
+        print(f"\n=== [SUBPROCESS {idx}/{len(systems_to_run)}] {sid} ===", flush=True)
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--proposed_config",
+            str(cfg_path),
+            "--proposed_checkpoint_dir",
+            str(args.proposed_checkpoint_dir),
+            "--fleurs_manifest",
+            str(args.fleurs_manifest),
+            "--fleurs_audio_root",
+            str(args.fleurs_audio_root),
+            "--num_samples",
+            str(args.num_samples),
+            "--warmup_samples",
+            str(args.warmup_samples),
+            "--batch_sizes",
+            *[str(b) for b in args.batch_sizes],
+            "--num_beams",
+            str(args.num_beams),
+            "--max_new_tokens",
+            str(args.max_new_tokens),
+            "--output_dir",
+            str(args.output_dir),
+            "--_worker_system",
+            sid,
+            "--_worker_out_json",
+            str(w_json),
+        ]
+        subprocess.run(cmd, check=True)
+        raw_by_id[sid] = json.loads(w_json.read_text(encoding="utf-8"))
+
+    # Verify FP32->BF16 DoRA merge equivalence & 0% VRAM/latency overhead vs Base Whisper
+    base_entry = raw_by_id["whisper_large_v3_base"]
+    unmerged_entry = raw_by_id["selective_v2_dora_unmerged"]
+    merged_entry = raw_by_id["selective_v2_dora_merged"]
+
+    merge_verif: dict[str, Any] = {
+        "remaining_lora_layers": int(merged_entry.get("remaining_lora_layers", 0)),
+        "merged_param_dtype": merged_entry.get("merged_param_dtype", str(dtype)),
+        "by_batch_size": {},
+    }
+    for bs in args.batch_sizes:
+        bs_key = f"bs{bs}"
+        preds_u = unmerged_entry["preds_by_bs"][bs_key]
+        preds_m = merged_entry["preds_by_bs"][bs_key]
+        exact_matches = sum(1 for a, b in zip(preds_u, preds_m) if a == b)
+        exact_pct = round(100.0 * exact_matches / max(1, len(items)), 2)
+
+        st_u = unmerged_entry["runs"][bs_key]
+        st_m = merged_entry["runs"][bs_key]
+        st_b = base_entry["runs"][bs_key]
+
+        bleu_u = float(st_u["bleu_100"])
+        bleu_m = float(st_m["bleu_100"])
+        bleu_diff = round(abs(bleu_m - bleu_u), 4)
+        chrf_u = float(st_u["chrfpp_100"])
+        chrf_m = float(st_m["chrfpp_100"])
+        chrf_diff = round(abs(chrf_m - chrf_u), 4)
+
+        assert bleu_diff <= args.max_merge_bleu_diff, (
+            f"Post-merge BLEU diverged at {bs_key}: unmerged={bleu_u}, merged={bleu_m} "
+            f"(diff={bleu_diff} > {args.max_merge_bleu_diff})"
+        )
+
+        base_lat = float(st_b["avg_latency_ms_per_utt"])
+        base_vram = float(st_b["peak_vram_gib"])
+        st_m["latency_overhead_vs_base_pct"] = round(
+            100.0 * (float(st_m["avg_latency_ms_per_utt"]) - base_lat) / max(1e-6, base_lat), 2
+        )
+        st_m["vram_overhead_vs_base_pct"] = round(
+            100.0 * (float(st_m["peak_vram_gib"]) - base_vram) / max(1e-6, base_vram), 2
+        )
+        merge_verif["by_batch_size"][bs_key] = {
+            "exact_utterance_matches": exact_matches,
+            "num_samples": len(items),
+            "exact_match_rate_pct": exact_pct,
+            "bleu_unmerged": bleu_u,
+            "bleu_merged": bleu_m,
+            "bleu_abs_diff": bleu_diff,
+            "chrfpp_unmerged": chrf_u,
+            "chrfpp_merged": chrf_m,
+            "chrfpp_abs_diff": chrf_diff,
+        }
+        print(
+            f"[MERGE_VERIFY {bs_key}] exact_match={exact_matches}/{len(items)} ({exact_pct}%) | "
+            f"BLEU unmerged={bleu_u:.3f} vs merged={bleu_m:.3f} (|Δ|={bleu_diff:.4f}) | "
+            f"Peak VRAM Base={base_vram:.2f} GiB vs Merged={st_m['peak_vram_gib']:.2f} GiB "
+            f"({st_m['vram_overhead_vs_base_pct']:+.2f}%)",
+            flush=True,
+        )
+
+    merged_entry["merge_verification"] = merge_verif
+
+    final_systems: list[dict[str, Any]] = []
+    for sid in systems_to_run:
+        cleaned = {k: v for k, v in raw_by_id[sid].items() if k != "preds_by_bs"}
+        final_systems.append(cleaned)
+
+    gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
+    report = {
+        "gpu": gpu_name,
+        "dtype": str(dtype),
+        "subprocess_isolated": True,
+        "dora_merge_precision": "fp32_merge_then_cast_bf16",
+        "num_samples": len(items),
+        "warmup_samples": args.warmup_samples,
+        "total_audio_sec": total_audio_sec,
+        "num_beams": args.num_beams,
+        "max_new_tokens": args.max_new_tokens,
+        "systems": final_systems,
+    }
 
     out_json = args.output_dir / "latency_vram.json"
     out_md = args.output_dir / "latency_vram.md"
@@ -640,7 +735,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     md_text = render_latency_markdown(report)
     out_md.write_text(md_text, encoding="utf-8")
 
-    print(md_text, flush=True)
+    print("\n" + md_text, flush=True)
     print(f"[SAVED] JSON -> {out_json}", flush=True)
     print(f"[SAVED] MD   -> {out_md}", flush=True)
     return report

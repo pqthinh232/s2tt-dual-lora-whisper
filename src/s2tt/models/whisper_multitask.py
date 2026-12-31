@@ -297,21 +297,34 @@ class WhisperDualLoraMultiTask(nn.Module):
             ckpt = torch.load(ctc_path, map_location=map_location, weights_only=True)
             self.ctc_head.load_state_dict(ckpt["state_dict"])
 
-    def export_inference_model(self, save_dir: Path | None = None) -> WhisperForConditionalGeneration:
+    def export_inference_model(
+        self,
+        save_dir: Path | None = None,
+        target_dtype: torch.dtype | None = None,
+    ) -> WhisperForConditionalGeneration:
         """
         Export a pure merged WhisperForConditionalGeneration for deployment/inference:
         - Strips all DropPath hooks
-        - Merges Dual-LoRA weights into base Whisper via `merge_and_unload()`
-        - Excludes `ctc_head` completely (zero inference overhead)
-        Works on a deep copy so the training wrapper stays intact if needed.
+        - Upcasts adapter + base weights to FP32 before `merge_and_unload()` to eliminate
+          BF16 column-norm rounding error in DoRA, then casts back to `target_dtype`
+          (defaults to the base model's original parameter dtype, e.g. BF16 on GPU / FP32 on CPU)
+        - Excludes `ctc_head` completely (zero inference overhead, 0 `LoraLayer` modules)
+        Works on a CPU deep copy so the training wrapper stays intact if needed.
         """
         was_training = self.training
         self.eval()
+        orig_param = next(self.whisper.parameters(), None)
+        out_dtype = target_dtype if target_dtype is not None else (
+            orig_param.dtype if orig_param is not None else torch.float32
+        )
+
         # Temporarily detach DropPath hooks before copying so merged model has zero hooks
         self.droppath_controller.remove()
         try:
-            peft_copy = copy.deepcopy(self.whisper)
+            peft_copy = copy.deepcopy(self.whisper).cpu().float()
             merged: WhisperForConditionalGeneration = peft_copy.merge_and_unload()
+            if out_dtype != torch.float32:
+                merged = merged.to(dtype=out_dtype)
             merged.eval()
             if save_dir is not None:
                 save_dir.mkdir(parents=True, exist_ok=True)

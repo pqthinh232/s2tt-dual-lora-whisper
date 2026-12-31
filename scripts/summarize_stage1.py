@@ -200,6 +200,8 @@ def main() -> None:
     md_lines = [
         "# Stage-1 & Fair-Closure Master Results (Low-Resource Vi->En Direct S2TT)",
         "",
+        "> **Benchmark Protocol**: `FLEURS-test (vi_vn -> en_us)` is reported as the **Human Gold Multi-Domain Benchmark**; `True OOD` applies strictly to configurations trained with `include_fleurs_train: false` (`0% FLEURS`).",
+        "",
         "## 1. Translation Quality, Semantic COMET & Representation Dynamics",
         "",
     ]

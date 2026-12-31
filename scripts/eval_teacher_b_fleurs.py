@@ -37,7 +37,8 @@ from score_comet_and_sigtest import CometScorer
 
 PHOWHISPER_CANDIDATES: tuple[str, ...] = (
     "vinai/PhoWhisper-large",
-    "huuquyet/PhoWhisper-large",
+    "vinai/PhoWhisper-medium",
+    "openai/whisper-large-v3",
 )
 
 
@@ -136,7 +137,7 @@ def run_phowhisper_asr_all(
     dtype: torch.dtype,
 ) -> tuple[str, dict[str, list[str]]]:
     candidates = (
-        (asr_model_id, "huuquyet/PhoWhisper-large")
+        (asr_model_id, "vinai/PhoWhisper-medium", "openai/whisper-large-v3")
         if asr_model_id == "vinai/PhoWhisper-large"
         else (asr_model_id,)
     )

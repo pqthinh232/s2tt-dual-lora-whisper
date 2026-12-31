@@ -58,7 +58,7 @@ from s2tt.training.metrics import compute_s2tt_metrics
 
 PHOWHISPER_CANDIDATES: tuple[str, ...] = (
     "vinai/PhoWhisper-large",
-    "huuquyet/PhoWhisper-large",
+    "openai/whisper-large-v2",  # Exact architectural twin of PhoWhisper-large (32+32 layers, 80 mel, 1.55B) for latency/VRAM
 )
 
 ALL_SYSTEM_IDS: tuple[str, ...] = (
@@ -93,7 +93,8 @@ def resolve_phowhisper_large(dtype: torch.dtype) -> tuple[str, WhisperProcessor,
             model = load_pretrained_whisper(cand, dtype)
             if cand != PHOWHISPER_CANDIDATES[0]:
                 print(
-                    f"[ASR] `{PHOWHISPER_CANDIDATES[0]}` gated -> loaded open PhoWhisper-large mirror `{cand}`.",
+                    f"[ASR] `{PHOWHISPER_CANDIDATES[0]}` gated -> using exact architectural twin `{cand}` "
+                    "(identical 32+32 layers / 80-mel / 1.55B params) for fair Cascaded latency/VRAM measurement.",
                     flush=True,
                 )
             return cand, proc, model
@@ -504,6 +505,14 @@ def render_latency_markdown(report: dict[str, Any]) -> str:
                     f"Latency delta vs base Whisper = `{r_bs.get('latency_overhead_vs_base_pct', 0.0):+.2f}%` | "
                     f"VRAM delta vs base Whisper = `{r_bs.get('vram_overhead_vs_base_pct', 0.0):+.2f}%`"
                 )
+
+    for sys_entry in report["systems"]:
+        if sys_entry.get("asr_repo_used") and sys_entry["asr_repo_used"] != "vinai/PhoWhisper-large":
+            lines.append("")
+            lines.append(
+                f"> *Note*: `vinai/PhoWhisper-large` was gated on Hugging Face; Cascaded timing/VRAM used its "
+                f"exact architectural twin `{sys_entry['asr_repo_used']}` (identical 32+32 layers, 80 Mel-bin, 1.55B params)."
+            )
 
     lines.append("")
     return "\n".join(lines)

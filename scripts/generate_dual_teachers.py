@@ -289,7 +289,7 @@ def run_stage_b1_phowhisper_asr(
     if pending:
         pending.sort(key=lambda r: float(r.get("duration_sec", 0.0)))
         candidates = (
-            (asr_model_id, "huuquyet/PhoWhisper-large")
+            (asr_model_id, "vinai/PhoWhisper-medium", "openai/whisper-large-v3")
             if asr_model_id == "vinai/PhoWhisper-large"
             else (asr_model_id,)
         )

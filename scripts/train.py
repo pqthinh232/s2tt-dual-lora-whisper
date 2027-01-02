@@ -95,6 +95,8 @@ def build_train_dataset_from_config(
     audio_root = Path(data_cfg["vivos_audio_root"])
     train_manifest = manifest_dir / data_cfg["train_manifest"]
     include_fleurs_train = bool(data_cfg.get("include_fleurs_train", True))
+    include_vivos_train = bool(data_cfg.get("include_vivos_train", True))
+    dedup_fleurs = bool(data_cfg.get("deduplicate_fleurs_before_upsample", False))
     fleurs_upsample = int(data_cfg.get("fleurs_upsample_factor", 1 if include_fleurs_train else 0))
 
     extra_manifests: list[Path] = []
@@ -109,6 +111,7 @@ def build_train_dataset_from_config(
     kd_audio_root = Path(kd_audio_raw) if kd_audio_raw else None
     target_field = str(data_cfg.get("target_field", "en") or "en").strip()
     use_sample_weights = bool(data_cfg.get("use_sample_weights", True))
+    normalize_kd_weights = bool(data_cfg.get("normalize_kd_weights", False))
 
     ds = VivosS2TTDataset(
         manifest_path=train_manifest,
@@ -119,24 +122,23 @@ def build_train_dataset_from_config(
         max_duration_sec=float(data_cfg.get("max_duration_sec", 30.0)),
         max_samples=int(data_cfg.get("max_train_samples", 0)),
         include_fleurs=include_fleurs_train,
+        include_vivos=include_vivos_train,
+        deduplicate_fleurs_before_upsample=dedup_fleurs,
         extra_manifest_paths=extra_manifests or None,
         kd_audio_root=kd_audio_root,
         target_field=target_field,
         use_sample_weights=use_sample_weights,
+        normalize_kd_weights=normalize_kd_weights,
         fleurs_upsample_factor=fleurs_upsample,
         teacher_feature_extractor=teacher_feature_extractor,
     )
-    if not include_fleurs_train:
+    if not include_fleurs_train or not include_vivos_train or extra_manifests or fleurs_upsample != 1:
         print(
-            f"[DATA] include_fleurs_train=False -> excluded {ds.excluded_fleurs_count} FLEURS rows; "
-            f"base_vivos={ds.base_row_count} | kd_open={ds.kd_row_count} | total={len(ds)}.",
-            flush=True,
-        )
-    elif extra_manifests or fleurs_upsample != 1:
-        print(
-            f"[DATA] Mixing summary: base={ds.base_row_count} (fleurs_upsample={fleurs_upsample}x, "
-            f"+{ds.upsampled_fleurs_added_count} rows) | kd_open={ds.kd_row_count} "
-            f"(dropped_invalid_target={ds.dropped_invalid_kd_target_count}) | "
+            f"[DATA] Mixing summary: base={ds.base_row_count} "
+            f"(include_fleurs={include_fleurs_train}, include_vivos={include_vivos_train}, "
+            f"dedup_fleurs={dedup_fleurs}, fleurs_upsample={fleurs_upsample}x) | "
+            f"kd_open={ds.kd_row_count} (dropped_invalid={ds.dropped_invalid_kd_target_count}, "
+            f"norm_scale={ds.kd_weight_norm_scale:.3f}) | "
             f"target_field={target_field} | use_sample_weights={use_sample_weights} | total={len(ds)}",
             flush=True,
         )

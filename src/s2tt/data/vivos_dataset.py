@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -61,10 +62,13 @@ class VivosS2TTDataset(Dataset):
         max_samples: int = 0,
         target_sr: int = 16000,
         include_fleurs: bool = True,
+        include_vivos: bool = True,
+        deduplicate_fleurs_before_upsample: bool = False,
         extra_manifest_paths: list[Path] | None = None,
         kd_audio_root: Path | None = None,
         target_field: str = "en",
         use_sample_weights: bool = True,
+        normalize_kd_weights: bool = False,
         fleurs_upsample_factor: int = 1,
         teacher_feature_extractor: Any | None = None,
     ) -> None:
@@ -76,13 +80,17 @@ class VivosS2TTDataset(Dataset):
         self.ctc_vocab = ctc_vocab
         self.target_sr = target_sr
         self.include_fleurs = bool(include_fleurs)
+        self.include_vivos = bool(include_vivos)
+        self.deduplicate_fleurs_before_upsample = bool(deduplicate_fleurs_before_upsample)
         self.target_field = str(target_field or "en").strip() or "en"
         self.use_sample_weights = bool(use_sample_weights)
+        self.normalize_kd_weights = bool(normalize_kd_weights)
         self.fleurs_upsample_factor = max(0, int(fleurs_upsample_factor))
 
         raw_rows = load_manifest_jsonl(manifest_path, max_samples=0)
         base_kept: list[dict[str, Any]] = []
         excluded_fleurs = 0
+        excluded_vivos = 0
         upsampled_fleurs_added = 0
 
         for r in raw_rows:
@@ -91,6 +99,10 @@ class VivosS2TTDataset(Dataset):
                 if not self.include_fleurs or self.fleurs_upsample_factor == 0:
                     excluded_fleurs += 1
                     continue
+                if self.deduplicate_fleurs_before_upsample:
+                    uid_str = str(r.get("utt_id", ""))
+                    if re.search(r"_rep\d+$", uid_str):
+                        continue
                 for copy_idx in range(self.fleurs_upsample_factor):
                     row_copy = dict(r)
                     row_copy["_is_kd_external"] = False
@@ -98,13 +110,18 @@ class VivosS2TTDataset(Dataset):
                         upsampled_fleurs_added += 1
                     base_kept.append(row_copy)
             else:
+                if not self.include_vivos:
+                    excluded_vivos += 1
+                    continue
                 row_copy = dict(r)
                 row_copy["_is_kd_external"] = False
                 base_kept.append(row_copy)
 
         self.excluded_fleurs_count = excluded_fleurs
+        self.excluded_vivos_count = excluded_vivos
         self.upsampled_fleurs_added_count = upsampled_fleurs_added
         self.dropped_invalid_kd_target_count = 0
+        self.kd_weight_norm_scale = 1.0
 
         extra_kept: list[dict[str, Any]] = []
         for extra_path in extra_manifest_paths or []:
@@ -125,6 +142,14 @@ class VivosS2TTDataset(Dataset):
                         self.dropped_invalid_kd_target_count += 1
                         continue
                 extra_kept.append(row_copy)
+
+        if self.use_sample_weights and self.normalize_kd_weights and extra_kept:
+            raw_ws = [float(r.get("sample_weight", 1.0) or 0.0) for r in extra_kept]
+            mean_w = sum(raw_ws) / max(1, len(raw_ws))
+            if mean_w > 1e-6:
+                self.kd_weight_norm_scale = 1.0 / mean_w
+                for r in extra_kept:
+                    r["sample_weight"] = float(r.get("sample_weight", 1.0) or 0.0) * self.kd_weight_norm_scale
 
         base_filtered = [
             r for r in base_kept if float(r.get("duration_sec", 0.0)) <= max_duration_sec

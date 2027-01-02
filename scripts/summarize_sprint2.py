@@ -102,6 +102,9 @@ SPRINT2_SPECS: list[tuple[str, str, str]] = [
     ("Semi-Supervised (+60h)", "s2_kd5_cpqwd_cafe_cka", "**KD-5 (Proposed Sprint 2): +60h CP-QWD + 50Hz CAFE-CKA**"),
     ("True OOD (0% FLEURS)", "ood_selective_v2_dora_vivos_only", "Stage-1 True OOD: Selective v2 + DoRA (VIVOS-Only)"),
     ("True OOD (0% FLEURS)", "s2_kd5_true_ood_no_fleurs", "**S2-True-OOD: VIVOS + 60h CP-QWD + 50Hz CAFE-CKA**"),
+    ("True OOD (0% FLEURS)", "s2_diag_pure_open60h_ood", "**S2-Diag-1 (Pure True OOD): 53.3h CP-QWD Only (0% VIVOS, 0% FLEURS)**"),
+    ("Semi-Supervised (+60h)", "s2_diag_clean_mix_1x_fleurs_cpqwd", "**S2-Diag-2 (Balanced Mix): 1x FLEURS + 53.3h Mean-Norm CP-QWD**"),
+    ("Semi-Supervised (+60h)", "s2_diag_highcap_ffn_cpqwd", "**S2-Diag-3 (High-Cap DoRA+FFN): 1x FLEURS + 53.3h Mean-Norm CP-QWD**"),
 ]
 
 
@@ -211,15 +214,21 @@ def main() -> None:
         dynamics_dirs.append(args.stage1_root / "dynamics")
 
     comet_blob = load_json_if_exists(args.comet_sigtest_json) or {}
-    comet_systems = comet_blob.get("systems", {})
-    anchor_id = comet_blob.get("anchor_run_id", "s2_kd5_cpqwd_cafe_cka")
-    sig_list = comet_blob.get("paired_bootstrap", [])
+    bm_blob = comet_blob.get("benchmarks", {})
+    fl_bm_sys = bm_blob.get("fleurs_test", {}).get("systems", {})
+    vv_bm_sys = bm_blob.get("vivos_test_unseen", {}).get("systems", {})
+
+    # Normalize into unified `run_id -> {"fleurs_test": ..., "vivos_test_unseen": ...}` lookup
+    comet_systems: dict[str, Any] = dict(comet_blob.get("systems", {}))
     sig_by_other: dict[str, dict[str, Any]] = {}
-    for item in sig_list:
-        other = item.get("baseline_run_id") or item.get("other_run_id") or item.get("system_b")
-        bm = item.get("benchmark", "fleurs_test")
-        if other:
-            sig_by_other.setdefault(str(other), {})[str(bm)] = item
+    for rid, entry in fl_bm_sys.items():
+        comet_systems.setdefault(rid, {})["fleurs_test"] = entry
+        sig_by_other.setdefault(rid, {})["fleurs_test"] = entry
+    for rid, entry in vv_bm_sys.items():
+        comet_systems.setdefault(rid, {})["vivos_test_unseen"] = entry
+        sig_by_other.setdefault(rid, {})["vivos_test_unseen"] = entry
+
+    anchor_id = comet_blob.get("anchor_run_id", "s2_kd5_cpqwd_cafe_cka")
 
     all_rows: list[dict[str, Any]] = []
     for ref in EXTERNAL_BASELINES:

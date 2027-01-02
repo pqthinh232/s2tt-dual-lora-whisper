@@ -1,0 +1,35 @@
+inherits: "s2_diag_clean_mix_1x_fleurs_cpqwd.yaml"
+
+experiment:
+  run_id: "s2_diag_highcap_ffn_cpqwd"
+  seed: 42
+  notes: "Sprint 2 Diagnostic 3 (Higher-Capacity 0%-Overhead DoRA + FFN): enc_low=0, enc_high=32+FFN, dec_cross=32, dec_self=16+FFN, lr=6e-5 on 1x Unique FLEURS + 53.3h Mean-Norm CP-QWD"
+
+lora:
+  encoder:
+    include_ffn: true
+  decoder:
+    include_ffn: true
+  encoder_split_layer: 16
+  encoder_low:
+    r: 0
+    alpha: 0
+  encoder_high:
+    r: 32
+    alpha: 64
+  decoder_self_attn:
+    r: 16
+    alpha: 32
+  decoder_cross_attn:
+    r: 32
+    alpha: 64
+  use_dora: true
+
+training:
+  epochs: 3
+  learning_rate: 6.0e-5
+  checkpoint_selection_metric: "fleurs_bleu"
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/sprint2/s2_diag_highcap_ffn_cpqwd"
+  sync_after_eval: true

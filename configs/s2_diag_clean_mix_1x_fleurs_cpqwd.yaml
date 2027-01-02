@@ -1,0 +1,31 @@
+inherits: "exp_selective_v2_dora.yaml"
+
+experiment:
+  run_id: "s2_diag_clean_mix_1x_fleurs_cpqwd"
+  seed: 42
+  notes: "Sprint 2 Diagnostic 2 (Balanced Clean Mix): 1x Unique Gold FLEURS-train (2,923) + 53.3h Mean-Normalized CP-QWD (17,277, 0% VIVOS drag), Selective v2 + DoRA 17.45M"
+
+data:
+  include_fleurs_train: true
+  include_vivos_train: false
+  deduplicate_fleurs_before_upsample: true
+  fleurs_upsample_factor: 1
+  kd_manifest_path: "/home/marimo/s2tt-dual-lora-whisper/outputs/kd_manifests/cpqwd_60h.jsonl"
+  kd_audio_root: "/home/marimo/s2tt-dual-lora-whisper/data/open_vi_60h"
+  target_field: "en_target"
+  use_sample_weights: true
+  normalize_kd_weights: true
+  num_workers: 8
+
+training:
+  epochs: 3
+  learning_rate: 3.5e-5
+  checkpoint_selection_metric: "fleurs_bleu"
+
+cka:
+  enabled: false
+  lambda_cka: 0.0
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/sprint2/s2_diag_clean_mix_1x_fleurs_cpqwd"
+  sync_after_eval: true

@@ -1,0 +1,30 @@
+inherits: "exp_selective_v2_dora.yaml"
+
+experiment:
+  run_id: "s2_diag_pure_open60h_ood"
+  seed: 42
+  notes: "Sprint 2 Diagnostic 1 (100% Pure True Zero-FLEURS OOD): 53.3h CP-QWD Only (0% VIVOS, 0% FLEURS-train, 0% FLEURS-dev, mean-normalized soft weights, Selective v2 + DoRA 17.45M)"
+
+data:
+  include_fleurs_train: false
+  include_vivos_train: false
+  fleurs_upsample_factor: 0
+  fleurs_val_manifest: ""
+  kd_manifest_path: "/home/marimo/s2tt-dual-lora-whisper/outputs/kd_manifests/cpqwd_60h.jsonl"
+  kd_audio_root: "/home/marimo/s2tt-dual-lora-whisper/data/open_vi_60h"
+  target_field: "en_target"
+  use_sample_weights: true
+  normalize_kd_weights: true
+  num_workers: 8
+
+training:
+  epochs: 3
+  learning_rate: 3.5e-5
+
+cka:
+  enabled: false
+  lambda_cka: 0.0
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/sprint2/s2_diag_pure_open60h_ood"
+  sync_after_eval: true

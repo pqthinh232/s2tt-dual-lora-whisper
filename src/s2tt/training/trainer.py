@@ -526,14 +526,22 @@ class DualLoraTrainer:
                     )
                     ep_metrics["fleurs_val"] = fleurs_res["full"]
                     fleurs_bleu = float(fleurs_res["full"]["bleu"])
-                    selection_score = (2.0 * unseen_bleu * fleurs_bleu) / max(1e-6, unseen_bleu + fleurs_bleu)
-                    ep_metrics["val_harmonic_bleu"] = round(selection_score, 3)
+                    harmonic_bleu = (2.0 * unseen_bleu * fleurs_bleu) / max(1e-6, unseen_bleu + fleurs_bleu)
+                    ep_metrics["val_harmonic_bleu"] = round(harmonic_bleu, 3)
+                    sel_mode = str(self.cfg["training"].get("checkpoint_selection_metric", "harmonic")).lower()
+                    if sel_mode == "fleurs_chrfpp":
+                        selection_score = float(fleurs_res["full"]["chrfpp"])
+                    elif sel_mode == "fleurs_bleu":
+                        selection_score = fleurs_bleu
+                    else:
+                        selection_score = harmonic_bleu
                     print(
                         f"[EPOCH_COMPLETE] ep={epoch} | train_loss={ep_metrics['train_loss']:.4f} | "
                         f"vivos_unseen_bleu={unseen_bleu:.2f} | "
                         f"fleurs_dev_bleu={fleurs_bleu:.2f} (chrF={fleurs_res['full']['chrf']:.2f}, "
                         f"chrF++={fleurs_res['full']['chrfpp']:.2f}) | "
-                        f"H_bleu={selection_score:.2f} | fleurs_rep={fleurs_res['full']['repetition_rate']:.2f}%",
+                        f"H_bleu={harmonic_bleu:.2f} | sel({sel_mode})={selection_score:.2f} | "
+                        f"fleurs_rep={fleurs_res['full']['repetition_rate']:.2f}%",
                         flush=True,
                     )
                 else:

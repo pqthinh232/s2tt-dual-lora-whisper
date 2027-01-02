@@ -62,6 +62,9 @@ KNOWN_SYSTEMS: list[tuple[str, str]] = [
     ("s2_kd4_cpqwd", "S2-KD4: +60h CP-QWD Soft-Weighted Distillation"),
     ("s2_kd5_cpqwd_cafe_cka", "**S2-KD5 (Proposed): +60h CP-QWD + 50Hz CAFE-CKA (enc_high)**"),
     ("s2_kd5_true_ood_no_fleurs", "**S2-True-OOD: VIVOS + 60h CP-QWD + CAFE-CKA (0% FLEURS)**"),
+    ("s2_diag_pure_open60h_ood", "**S2-Diag-1 (Pure True OOD): 53.3h CP-QWD Only (0% VIVOS, 0% FLEURS)**"),
+    ("s2_diag_clean_mix_1x_fleurs_cpqwd", "**S2-Diag-2 (Balanced Mix): 1x FLEURS + 53.3h Mean-Norm CP-QWD**"),
+    ("s2_diag_highcap_ffn_cpqwd", "**S2-Diag-3 (High-Cap DoRA+FFN): 1x FLEURS + 53.3h Mean-Norm CP-QWD**"),
 ]
 
 PRIMARY_SIGTEST_TARGETS: list[str] = [

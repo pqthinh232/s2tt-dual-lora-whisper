@@ -138,22 +138,59 @@ if [[ "${NEEDS_OPEN_60H}" == "true" ]]; then
         echo "[SYNC] Restoring Sprint 1 clean KD manifests (cpqwd_60h.jsonl) from ${DRIVE_KD_MANIFESTS} ..."
         rclone copy "${DRIVE_KD_MANIFESTS}" "${KD_MANIFESTS_DIR}" --transfers=8
     fi
-    # Verify local 60h FLAC files exist; restore from Drive if running on a fresh Molab container
-    MISSING_OPEN_AUDIO="$("${PY_BIN}" - <<'PY'
-import json
+    if [ ! -f "${OPEN_AUDIO_DIR}/audio_manifest.jsonl" ]; then
+        rclone copy "${DRIVE_OPEN_AUDIO}/audio_manifest.jsonl" "${OPEN_AUDIO_DIR}/" --transfers=2 2>/dev/null || true
+    fi
+
+    check_open_audio_complete() {
+        "${PY_BIN}" - <<'PY'
+import json, os
 from pathlib import Path
 m = Path("/home/marimo/s2tt-dual-lora-whisper/outputs/kd_manifests/cpqwd_60h.jsonl")
 if not m.exists():
     print("MISSING_MANIFEST")
 else:
-    rows = [json.loads(line) for _, line in zip(range(20), m.open(encoding="utf-8"))]
-    ok = all(Path(r["audio_path"]).exists() for r in rows)
-    print("OK" if ok else "NEED_RESTORE")
+    missing = 0
+    total = 0
+    with m.open(encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            total += 1
+            r = json.loads(line)
+            if not os.path.exists(r["audio_path"]):
+                missing += 1
+    print("OK" if (total > 0 and missing == 0) else f"MISSING:{missing}/{total}")
 PY
-)"
-    if [[ "${MISSING_OPEN_AUDIO}" != "OK" ]]; then
-        echo "[SYNC] Restoring 60h Multi-Dialect FLAC audio from ${DRIVE_OPEN_AUDIO} ..."
-        rclone copy "${DRIVE_OPEN_AUDIO}" "${OPEN_AUDIO_DIR}" --transfers=16
+    }
+
+    OPEN_AUDIO_STATUS="$(check_open_audio_complete)"
+    if [[ "${OPEN_AUDIO_STATUS}" != "OK" ]]; then
+        echo "[SYNC] Open 60h audio status=${OPEN_AUDIO_STATUS}; unpacking/restoring shard tar archives ..."
+        # Reuse local tars/ if already downloaded, otherwise pull from Drive `tars/`
+        if compgen -G "${OPEN_AUDIO_DIR}/tars/*.tar" > /dev/null; then
+            TAR_SRC_DIR="${OPEN_AUDIO_DIR}/tars"
+        else
+            TAR_SRC_DIR="${OPEN_AUDIO_DIR}/_drive_tars"
+            mkdir -p "${TAR_SRC_DIR}"
+            rclone copy "${DRIVE_OPEN_AUDIO}/tars" "${TAR_SRC_DIR}" --transfers=6
+        fi
+
+        for TF in "${TAR_SRC_DIR}"/*.tar; do
+            [ -f "${TF}" ] || continue
+            tar -xf "${TF}" -C "${OPEN_AUDIO_DIR}"
+        done
+        rm -rf "${OPEN_AUDIO_DIR}/_drive_tars" "${OPEN_AUDIO_DIR}/tars"
+
+        OPEN_AUDIO_STATUS_AFTER="$(check_open_audio_complete)"
+        echo "[SYNC] Post-unpack Open 60h audio verification: ${OPEN_AUDIO_STATUS_AFTER}"
+        if [[ "${OPEN_AUDIO_STATUS_AFTER}" != "OK" ]]; then
+            echo "[ERROR] Open 60h audio still incomplete after tar extraction (${OPEN_AUDIO_STATUS_AFTER})!" >&2
+            exit 1
+        fi
+    else
+        echo "[DATA] Verified all 60h Open Vi FLAC files referenced in cpqwd_60h.jsonl exist on local disk."
     fi
 fi
 

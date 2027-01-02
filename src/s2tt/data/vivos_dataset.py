@@ -190,7 +190,18 @@ class VivosS2TTDataset(Dataset):
 
     def _load_audio(self, row: dict[str, Any]) -> tuple[np.ndarray, float]:
         wav_path = self._resolve_wav_path(row)
-        audio, sr = sf.read(str(wav_path), dtype="float32")
+        if not wav_path.exists():
+            raise FileNotFoundError(
+                f"Audio file missing on disk: {wav_path} "
+                f"(utt_id={row.get('utt_id') or row.get('utterance_id')})"
+            )
+        try:
+            audio, sr = sf.read(str(wav_path), dtype="float32")
+        except Exception as exc:
+            # soundfile.LibsndfileError fails to unpickle across PyTorch DataLoader workers
+            raise RuntimeError(
+                f"Failed to decode audio {wav_path}: {type(exc).__name__}: {exc}"
+            ) from None
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
         if sr != self.target_sr:

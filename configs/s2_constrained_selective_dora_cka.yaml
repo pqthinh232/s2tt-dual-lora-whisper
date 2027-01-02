@@ -1,0 +1,27 @@
+inherits: "exp_selective_v2_dora.yaml"
+
+experiment:
+  run_id: "s2_constrained_selective_dora_cka"
+  seed: 42
+  notes: "Sprint 2 Constrained (22.3h Only, 0% Open 60h): Selective v2 + DoRA + SpecAugment + Online 50Hz CAFE-CKA (lambda=0.15, 10 epochs)"
+
+data:
+  include_fleurs_train: true
+  fleurs_upsample_factor: 1
+  kd_manifest_path: ""
+  target_field: "en"
+  use_sample_weights: false
+
+training:
+  epochs: 10
+
+cka:
+  enabled: true
+  lambda_cka: 0.15
+  teacher_model_name: "facebook/seamless-m4t-v2-large"
+  student_layers: [19, 23, 27, 31]
+  teacher_layers: [13, 17, 21, 23]
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/sprint2/s2_constrained_selective_dora_cka"
+  sync_after_eval: true

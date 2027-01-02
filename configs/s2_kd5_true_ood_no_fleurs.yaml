@@ -1,0 +1,29 @@
+inherits: "exp_selective_v2_dora.yaml"
+
+experiment:
+  run_id: "s2_kd5_true_ood_no_fleurs"
+  seed: 42
+  notes: "Sprint 2 True Zero-FLEURS OOD Rescue (0% FLEURS-train, 0% FLEURS-dev): VIVOS-train + 60h Open CP-QWD + Online 50Hz CAFE-CKA (lambda=0.15)"
+
+data:
+  include_fleurs_train: false
+  fleurs_upsample_factor: 0
+  fleurs_val_manifest: ""
+  kd_manifest_path: "/home/marimo/s2tt-dual-lora-whisper/outputs/kd_manifests/cpqwd_60h.jsonl"
+  kd_audio_root: "/home/marimo/s2tt-dual-lora-whisper/data/open_vi_60h"
+  target_field: "en_target"
+  use_sample_weights: true
+
+training:
+  epochs: 5
+
+cka:
+  enabled: true
+  lambda_cka: 0.15
+  teacher_model_name: "facebook/seamless-m4t-v2-large"
+  student_layers: [19, 23, 27, 31]
+  teacher_layers: [13, 17, 21, 23]
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/sprint2/s2_kd5_true_ood_no_fleurs"
+  sync_after_eval: true

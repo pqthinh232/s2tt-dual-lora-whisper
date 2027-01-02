@@ -13,6 +13,7 @@ import soundfile as sf
 import torch
 from torch.utils.data import Dataset
 
+from s2tt.data.cpqwd_scoring import check_candidate_hard_filter
 from s2tt.data.ctc_vocab import VietnameseCharCTCVocab
 
 
@@ -47,7 +48,7 @@ def is_fleurs_manifest_row(row: dict[str, Any]) -> bool:
 
 
 class VivosS2TTDataset(Dataset):
-    """Loads VIVOS / Hybrid 16kHz audio + Vietnamese transcript (for CTC) + English target (for CE)."""
+    """Loads VIVOS / Hybrid / 60h Open KD 16kHz audio + Vietnamese transcript + English target + CP-QWD weights."""
 
     def __init__(
         self,
@@ -60,40 +61,131 @@ class VivosS2TTDataset(Dataset):
         max_samples: int = 0,
         target_sr: int = 16000,
         include_fleurs: bool = True,
+        extra_manifest_paths: list[Path] | None = None,
+        kd_audio_root: Path | None = None,
+        target_field: str = "en",
+        use_sample_weights: bool = True,
+        fleurs_upsample_factor: int = 1,
+        teacher_feature_extractor: Any | None = None,
     ) -> None:
         self.audio_root = Path(audio_root)
+        self.kd_audio_root = Path(kd_audio_root) if kd_audio_root is not None else None
         self.feature_extractor = feature_extractor
+        self.teacher_feature_extractor = teacher_feature_extractor
         self.tokenizer = tokenizer
         self.ctc_vocab = ctc_vocab
         self.target_sr = target_sr
         self.include_fleurs = bool(include_fleurs)
+        self.target_field = str(target_field or "en").strip() or "en"
+        self.use_sample_weights = bool(use_sample_weights)
+        self.fleurs_upsample_factor = max(0, int(fleurs_upsample_factor))
 
         raw_rows = load_manifest_jsonl(manifest_path, max_samples=0)
-        if not self.include_fleurs:
-            kept_rows = [r for r in raw_rows if not is_fleurs_manifest_row(r)]
-            self.excluded_fleurs_count = len(raw_rows) - len(kept_rows)
-        else:
-            kept_rows = raw_rows
-            self.excluded_fleurs_count = 0
+        base_kept: list[dict[str, Any]] = []
+        excluded_fleurs = 0
+        upsampled_fleurs_added = 0
 
-        filtered = [
-            r for r in kept_rows if float(r.get("duration_sec", 0.0)) <= max_duration_sec
+        for r in raw_rows:
+            is_fl = is_fleurs_manifest_row(r)
+            if is_fl:
+                if not self.include_fleurs or self.fleurs_upsample_factor == 0:
+                    excluded_fleurs += 1
+                    continue
+                for copy_idx in range(self.fleurs_upsample_factor):
+                    row_copy = dict(r)
+                    row_copy["_is_kd_external"] = False
+                    if copy_idx > 0:
+                        upsampled_fleurs_added += 1
+                    base_kept.append(row_copy)
+            else:
+                row_copy = dict(r)
+                row_copy["_is_kd_external"] = False
+                base_kept.append(row_copy)
+
+        self.excluded_fleurs_count = excluded_fleurs
+        self.upsampled_fleurs_added_count = upsampled_fleurs_added
+        self.dropped_invalid_kd_target_count = 0
+
+        extra_kept: list[dict[str, Any]] = []
+        for extra_path in extra_manifest_paths or []:
+            ep = Path(extra_path)
+            for r in load_manifest_jsonl(ep, max_samples=0):
+                row_copy = dict(r)
+                row_copy["_is_kd_external"] = True
+                tgt = self._resolve_target_text(row_copy)
+                if not tgt:
+                    self.dropped_invalid_kd_target_count += 1
+                    continue
+                # When ablating raw single-teacher columns (`en_teacher_a` or `en_teacher_b`) on
+                # `cpqwd_60h.jsonl`, single-survivor rescued rows may have an invalid other-teacher candidate.
+                if self.target_field in ("en_teacher_a", "en_teacher_b"):
+                    vi_src = str(row_copy.get("vi_asr") or row_copy.get("vi_norm") or row_copy.get("vi_raw") or "")
+                    ok, _ = check_candidate_hard_filter(vi_src, tgt)
+                    if not ok:
+                        self.dropped_invalid_kd_target_count += 1
+                        continue
+                extra_kept.append(row_copy)
+
+        base_filtered = [
+            r for r in base_kept if float(r.get("duration_sec", 0.0)) <= max_duration_sec
         ]
+        extra_filtered = [
+            r for r in extra_kept if float(r.get("duration_sec", 0.0)) <= max_duration_sec
+        ]
+
+        self.base_row_count = len(base_filtered)
+        self.kd_row_count = len(extra_filtered)
+
         if max_samples > 0:
-            filtered = filtered[:max_samples]
-        self.rows = filtered
+            if extra_filtered and base_filtered:
+                n_base = max(1, max_samples // 2)
+                n_extra = max(1, max_samples - n_base)
+                self.rows = base_filtered[:n_base] + extra_filtered[:n_extra]
+                self.rows = self.rows[:max_samples]
+            else:
+                self.rows = (base_filtered + extra_filtered)[:max_samples]
+        else:
+            self.rows = base_filtered + extra_filtered
 
     def __len__(self) -> int:
         return len(self.rows)
 
+    def _resolve_target_text(self, row: dict[str, Any]) -> str:
+        # For external KD rows, prioritize `self.target_field` (e.g. `en_teacher_a`, `en_teacher_b`, `en_target`).
+        # For supervised rows (`hybrid_train.jsonl`), fall back cleanly to `en` if `self.target_field` is absent.
+        if self.target_field in row and row[self.target_field] is not None:
+            cand = str(row[self.target_field]).strip()
+            if cand or bool(row.get("_is_kd_external", False)):
+                return cand
+        for fallback_key in ("en_target", "en"):
+            if row.get(fallback_key) is not None:
+                return str(row[fallback_key]).strip()
+        return ""
+
     def _resolve_wav_path(self, row: dict[str, Any]) -> Path:
-        if row.get("audio_abspath"):
-            return Path(str(row["audio_abspath"]))
+        abs_cand = row.get("audio_abspath") or row.get("audio_path")
+        if abs_cand:
+            p = Path(str(abs_cand))
+            if p.is_absolute():
+                if p.exists() or self.kd_audio_root is None:
+                    return p
+                norm_str = str(p).replace("\\", "/")
+                if "/audio/" in norm_str:
+                    rel_after_audio = norm_str.split("/audio/", 1)[1]
+                    alt = self.kd_audio_root / "audio" / rel_after_audio
+                    if alt.exists():
+                        return alt
+                return p
+            base_root = self.kd_audio_root if (row.get("_is_kd_external") and self.kd_audio_root) else self.audio_root
+            return base_root / p
+
         rel = Path(str(row["audio_relpath"]))
         if rel.is_absolute():
             return rel
         if row.get("audio_root"):
             return Path(str(row["audio_root"])) / rel
+        if row.get("_is_kd_external") and self.kd_audio_root is not None:
+            return self.kd_audio_root / rel
         return self.audio_root / rel
 
     def _load_audio(self, row: dict[str, Any]) -> tuple[np.ndarray, float]:
@@ -122,24 +214,47 @@ class VivosS2TTDataset(Dataset):
         enc_input_len = max(1, min(max_enc_frames, math.ceil(duration_sec * 50.0)))
 
         # Encode target English text WITHOUT relying on pad_token_id == eos_token_id masking!
-        target_text = str(row["en"]).strip()
+        target_text = self._resolve_target_text(row)
         target_ids = self.tokenizer(target_text, add_special_tokens=False).input_ids
         if self.tokenizer.eos_token_id is None:
             raise ValueError("Tokenizer must define eos_token_id.")
         # Explicitly append the single true EOS token at the end
         label_ids = list(target_ids) + [int(self.tokenizer.eos_token_id)]
 
+        if self.use_sample_weights:
+            raw_w = row.get("sample_weight", 1.0)
+            sample_weight = float(1.0 if raw_w is None else raw_w)
+        else:
+            sample_weight = 1.0
+
+        utt_id = str(row.get("utt_id") or row.get("utterance_id") or f"utt_{idx:06d}")
+        vi_text = str(row.get("vi_norm") or row.get("vi_raw") or row.get("vi_asr") or "")
+
         item: dict[str, Any] = {
-            "utt_id": row["utt_id"],
+            "utt_id": utt_id,
             "speaker_id": row.get("speaker_id", ""),
             "input_features": input_features,
             "label_ids": label_ids,
             "encoder_input_length": enc_input_len,
-            "vi_norm": str(row.get("vi_norm") or row.get("vi_raw") or ""),
+            "vi_norm": vi_text,
             "en": target_text,
             "is_seen_in_train": bool(row.get("is_seen_in_train", False)),
             "duration_sec": duration_sec,
+            "sample_weight": sample_weight,
         }
+
+        if self.teacher_feature_extractor is not None:
+            # Asymmetric SpecAugment guarantee: extract clean 50 Hz 160-dim fbank features
+            # directly from unmasked 16kHz mono waveform for frozen w2v-BERT 2.0 Teacher.
+            t_feats = self.teacher_feature_extractor(
+                audio, sampling_rate=self.target_sr, return_tensors="pt"
+            )
+            t_in = t_feats["input_features"][0]
+            item["teacher_input_features"] = t_in
+            if "attention_mask" in t_feats:
+                item["teacher_attention_mask"] = t_feats["attention_mask"][0].to(dtype=torch.long)
+            else:
+                item["teacher_attention_mask"] = torch.ones(t_in.size(0), dtype=torch.long)
 
         if self.ctc_vocab is not None:
             item["ctc_label_ids"] = self.ctc_vocab.encode(item["vi_norm"])
@@ -206,10 +321,19 @@ class WhisperMultiTaskCollator:
         for i, seq in enumerate(label_seqs):
             labels[i, : len(seq)] = torch.tensor(seq, dtype=torch.long)
 
+        sample_weights = torch.tensor(
+            [float(f.get("sample_weight", 1.0)) for f in features], dtype=torch.float32
+        )
+        durations_sec = torch.tensor(
+            [float(f.get("duration_sec", 0.0)) for f in features], dtype=torch.float32
+        )
+
         batch: dict[str, Any] = {
             "input_features": input_features,
             "labels": labels,
             "encoder_input_lengths": encoder_input_lengths,
+            "sample_weights": sample_weights,
+            "durations_sec": durations_sec,
             "utt_ids": [f["utt_id"] for f in features],
             "vi_norms": [f["vi_norm"] for f in features],
             "en_refs": [f["en"] for f in features],
@@ -223,6 +347,22 @@ class WhisperMultiTaskCollator:
             for i, seq in enumerate(dec_in_seqs):
                 decoder_input_ids[i, : len(seq)] = torch.tensor(seq, dtype=torch.long)
             batch["decoder_input_ids"] = decoder_input_ids
+
+        if "teacher_input_features" in features[0]:
+            t_seqs = [f["teacher_input_features"] for f in features]
+            t_masks = [f["teacher_attention_mask"] for f in features]
+            max_t_len = max(int(t.size(0)) for t in t_seqs)
+            feat_dim = int(t_seqs[0].size(-1))
+            padded_t_feats = torch.zeros(
+                (len(t_seqs), max_t_len, feat_dim), dtype=t_seqs[0].dtype
+            )
+            padded_t_masks = torch.zeros((len(t_seqs), max_t_len), dtype=torch.long)
+            for i, (tf, tm) in enumerate(zip(t_seqs, t_masks)):
+                t_len = int(tf.size(0))
+                padded_t_feats[i, :t_len, :] = tf
+                padded_t_masks[i, : int(tm.size(0))] = tm
+            batch["teacher_input_features"] = padded_t_feats
+            batch["teacher_attention_mask"] = padded_t_masks
 
         if self.include_ctc and "ctc_label_ids" in features[0]:
             ctc_seqs = [f["ctc_label_ids"] for f in features]

@@ -72,6 +72,50 @@ def configure_whisper_spec_augment(
             cfg.mask_feature_min_masks = int(spec.mask_feature_min_masks)
 
 
+def compute_weighted_sequence_ce_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    sample_weights: torch.Tensor | None = None,
+    label_smoothing: float = 0.0,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """
+    Confidence-Weighted Sequence-Level Cross-Entropy Loss (`L_CP-QWD`):
+      1. For each utterance `i` in the batch, compute token-averaged CE `l_i` across all
+         non-masked (`labels != -100`) target positions (preserving final EOS and `label_smoothing`)
+         in FP32.
+      2. Aggregate `L_CP-QWD = sum(w_i * l_i) / (sum(w_i) + eps)`.
+      3. When `sample_weights is None` (unweighted mode), uses `w_i = 1.0` for all valid
+         samples so `all(w_i == 1.0)` matches unweighted mode identically in both loss and gradients.
+    """
+    bsz, seq_len, vocab_size = logits.shape
+    logits_fp32 = logits.float()
+    token_ce = F.cross_entropy(
+        logits_fp32.reshape(-1, vocab_size),
+        labels.reshape(-1),
+        ignore_index=-100,
+        reduction="none",
+        label_smoothing=float(label_smoothing),
+    ).reshape(bsz, seq_len)
+
+    valid_mask_f = (labels != -100).to(dtype=logits_fp32.dtype)
+    token_ce = token_ce * valid_mask_f
+    tok_counts = valid_mask_f.sum(dim=1)  # (B,)
+    has_valid = (tok_counts > 0).to(dtype=logits_fp32.dtype)
+
+    per_sample_ce = token_ce.sum(dim=1) / tok_counts.clamp(min=1.0)  # l_i: (B,)
+
+    if sample_weights is None:
+        weights = has_valid
+    else:
+        weights = (
+            sample_weights.to(device=logits_fp32.device, dtype=logits_fp32.dtype).reshape(bsz)
+            * has_valid
+        )
+
+    return (weights * per_sample_ce).sum() / (weights.sum() + eps)
+
+
 class WhisperDualLoraMultiTask(nn.Module):
     """
     Unified model wrapper for Asymmetric Dual-LoRA S2TT:
@@ -158,12 +202,16 @@ class WhisperDualLoraMultiTask(nn.Module):
             spec_augment_spec=spec_aug,
         )
 
-    def _compute_ce_loss(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-        vocab_size = logits.size(-1)
-        return F.cross_entropy(
-            logits.float().reshape(-1, vocab_size),
-            labels.reshape(-1),
-            ignore_index=-100,
+    def _compute_ce_loss(
+        self,
+        logits: torch.Tensor,
+        labels: torch.Tensor,
+        sample_weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return compute_weighted_sequence_ce_loss(
+            logits=logits,
+            labels=labels,
+            sample_weights=sample_weights,
             label_smoothing=self.label_smoothing,
         )
 
@@ -172,6 +220,7 @@ class WhisperDualLoraMultiTask(nn.Module):
         input_features: torch.Tensor,
         labels: torch.Tensor | None = None,
         decoder_input_ids: torch.Tensor | None = None,
+        sample_weights: torch.Tensor | None = None,
         ctc_labels: torch.Tensor | None = None,
         ctc_label_lengths: torch.Tensor | None = None,
         encoder_input_lengths: torch.Tensor | None = None,
@@ -183,10 +232,13 @@ class WhisperDualLoraMultiTask(nn.Module):
             if (self.training and self.spec_augment_spec.enabled)
             else input_features
         )
+        # Only forward `labels` into HF Whisper when `decoder_input_ids` is omitted (so HF constructs
+        # `decoder_input_ids` via `shift_tokens_right`); we always compute FP32 per-sample CE below.
+        hf_labels = labels if decoder_input_ids is None else None
         outputs = self.whisper(
             input_features=feats_in,
             decoder_input_ids=decoder_input_ids,
-            labels=labels,
+            labels=hf_labels,
             output_hidden_states=output_hidden_states,
             return_dict=True,
         )
@@ -202,10 +254,8 @@ class WhisperDualLoraMultiTask(nn.Module):
         if labels is None:
             return result
 
-        ce_loss = (
-            self._compute_ce_loss(outputs.logits, labels)
-            if self.label_smoothing > 0.0
-            else outputs.loss
+        ce_loss = self._compute_ce_loss(
+            outputs.logits, labels, sample_weights=sample_weights
         )
         result["ce_loss"] = ce_loss
 

@@ -1,0 +1,25 @@
+inherits: "exp_selective_v2_dora.yaml"
+
+experiment:
+  run_id: "s2_kd1_e2e_naive"
+  seed: 42
+  notes: "Sprint 2 KD-1 (Semi-Supervised Mixed 22.3h + 60h): Naive Single-Teacher A (SeamlessM4T-v2 en_teacher_a, unweighted w=1.0, no CKA)"
+
+data:
+  include_fleurs_train: true
+  fleurs_upsample_factor: 2
+  kd_manifest_path: "/home/marimo/s2tt-dual-lora-whisper/outputs/kd_manifests/cpqwd_60h.jsonl"
+  kd_audio_root: "/home/marimo/s2tt-dual-lora-whisper/data/open_vi_60h"
+  target_field: "en_teacher_a"
+  use_sample_weights: false
+
+training:
+  epochs: 5
+
+cka:
+  enabled: false
+  lambda_cka: 0.0
+
+backup:
+  rclone_dest: "gdrive:S2TT_Runs/sprint2/s2_kd1_e2e_naive"
+  sync_after_eval: true

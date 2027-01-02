@@ -25,6 +25,11 @@ from s2tt.data.vivos_dataset import (
     is_fleurs_manifest_row,
     load_manifest_jsonl,
 )
+from s2tt.models.confined_cka import (
+    ConfinedCKASpec,
+    ConfinedEncoderCKADistiller,
+    load_frozen_w2vbert2_speech_encoder,
+)
 from s2tt.models.droppath import DropPathSpec
 from s2tt.models.dual_lora import DualLoraSpec
 from s2tt.models.whisper_multitask import SpecAugmentSpec, WhisperDualLoraMultiTask
@@ -82,13 +87,29 @@ def build_train_dataset_from_config(
     feature_extractor: object,
     tokenizer: object,
     ctc_vocab: VietnameseCharCTCVocab | None = None,
+    teacher_feature_extractor: object | None = None,
 ) -> VivosS2TTDataset:
-    """Instantiate training dataset honoring `data.include_fleurs_train` (default True)."""
+    """Instantiate training dataset honoring `include_fleurs_train`, `fleurs_upsample_factor`, and 60h KD manifests."""
     data_cfg = cfg["data"]
     manifest_dir = Path(data_cfg["manifest_dir"])
     audio_root = Path(data_cfg["vivos_audio_root"])
     train_manifest = manifest_dir / data_cfg["train_manifest"]
     include_fleurs_train = bool(data_cfg.get("include_fleurs_train", True))
+    fleurs_upsample = int(data_cfg.get("fleurs_upsample_factor", 1 if include_fleurs_train else 0))
+
+    extra_manifests: list[Path] = []
+    kd_manifest_raw = str(data_cfg.get("kd_manifest_path", "") or "").strip()
+    if kd_manifest_raw:
+        extra_manifests.append(Path(kd_manifest_raw))
+    for p_str in data_cfg.get("extra_train_manifests", []) or []:
+        if str(p_str).strip():
+            extra_manifests.append(Path(str(p_str).strip()))
+
+    kd_audio_raw = str(data_cfg.get("kd_audio_root", "") or "").strip()
+    kd_audio_root = Path(kd_audio_raw) if kd_audio_raw else None
+    target_field = str(data_cfg.get("target_field", "en") or "en").strip()
+    use_sample_weights = bool(data_cfg.get("use_sample_weights", True))
+
     ds = VivosS2TTDataset(
         manifest_path=train_manifest,
         audio_root=audio_root,
@@ -98,11 +119,25 @@ def build_train_dataset_from_config(
         max_duration_sec=float(data_cfg.get("max_duration_sec", 30.0)),
         max_samples=int(data_cfg.get("max_train_samples", 0)),
         include_fleurs=include_fleurs_train,
+        extra_manifest_paths=extra_manifests or None,
+        kd_audio_root=kd_audio_root,
+        target_field=target_field,
+        use_sample_weights=use_sample_weights,
+        fleurs_upsample_factor=fleurs_upsample,
+        teacher_feature_extractor=teacher_feature_extractor,
     )
     if not include_fleurs_train:
         print(
             f"[DATA] include_fleurs_train=False -> excluded {ds.excluded_fleurs_count} FLEURS rows; "
-            f"kept {len(ds)} VIVOS-only training utterances.",
+            f"base_vivos={ds.base_row_count} | kd_open={ds.kd_row_count} | total={len(ds)}.",
+            flush=True,
+        )
+    elif extra_manifests or fleurs_upsample != 1:
+        print(
+            f"[DATA] Mixing summary: base={ds.base_row_count} (fleurs_upsample={fleurs_upsample}x, "
+            f"+{ds.upsampled_fleurs_added_count} rows) | kd_open={ds.kd_row_count} "
+            f"(dropped_invalid_target={ds.dropped_invalid_kd_target_count}) | "
+            f"target_field={target_field} | use_sample_weights={use_sample_weights} | total={len(ds)}",
             flush=True,
         )
     return ds
@@ -235,11 +270,24 @@ def main() -> None:
         json.dumps(param_summary, indent=2) + "\n", encoding="utf-8"
     )
 
+    cka_spec = ConfinedCKASpec.from_config(cfg.get("cka"))
+    teacher_fe = None
+    if cka_spec.is_active:
+        from transformers import SeamlessM4TFeatureExtractor
+
+        print(
+            f"[CAFE-CKA] Enabled (lambda_cka={cka_spec.lambda_cka}, "
+            f"student_layers={list(cka_spec.student_layers)} <-> teacher_layers={list(cka_spec.teacher_layers)})",
+            flush=True,
+        )
+        teacher_fe = SeamlessM4TFeatureExtractor.from_pretrained(cka_spec.teacher_model_name)
+
     train_ds = build_train_dataset_from_config(
         cfg=cfg,
         feature_extractor=processor.feature_extractor,
         tokenizer=processor.tokenizer,
         ctc_vocab=ctc_vocab,
+        teacher_feature_extractor=teacher_fe,
     )
     val_ds = VivosS2TTDataset(
         manifest_path=val_manifest,
@@ -312,6 +360,20 @@ def main() -> None:
         else None
     )
 
+    trainer_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    cka_distiller: ConfinedEncoderCKADistiller | None = None
+    if cka_spec.is_active:
+        teacher_speech_enc = load_frozen_w2vbert2_speech_encoder(
+            model_name=cka_spec.teacher_model_name,
+            dtype=model_dtype,
+            device=trainer_device,
+        )
+        cka_distiller = ConfinedEncoderCKADistiller(
+            student_model=model,
+            teacher_encoder=teacher_speech_enc,
+            spec=cka_spec,
+        )
+
     trainer = DualLoraTrainer(
         model=model,
         processor=processor,
@@ -319,7 +381,9 @@ def main() -> None:
         val_loader=val_loader,
         cfg=cfg,
         output_dir=args.output_dir,
+        device=trainer_device,
         fleurs_val_loader=fleurs_val_loader,
+        cka_distiller=cka_distiller,
     )
 
     if args.resume_from_checkpoint is not None:

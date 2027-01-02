@@ -53,8 +53,15 @@ KNOWN_SYSTEMS: list[tuple[str, str]] = [
     ("fair_uniform_r16_specaug_dora", "Fair Uniform r16/r16 + SpecAug + DoRA"),
     ("fair_uniform_r48_specaug_dora", "Fair Uniform r48/r48 + SpecAug + DoRA"),
     ("fair_reverse_r64_r16_specaug_dora", "Fair Reverse r64/r16 + SpecAug + DoRA"),
-    ("ood_selective_v2_dora_vivos_only", "True OOD: Selective v2 + DoRA (VIVOS-Only, 0% FLEURS)"),
-    ("exp_selective_v2_dora", "**Proposed: Selective v2 + DoRA (0/32, 32/4 + SpecAug + DoRA)**"),
+    ("ood_selective_v2_dora_vivos_only", "True OOD (Stage-1): Selective v2 + DoRA (VIVOS-Only, 0% FLEURS)"),
+    ("exp_selective_v2_dora", "Stage-1 Anchor: Selective v2 + DoRA (22.3h Constrained)"),
+    ("s2_constrained_selective_dora_cka", "S2-Constrained: Selective v2 + DoRA + CAFE-CKA (22.3h Only)"),
+    ("s2_kd1_e2e_naive", "S2-KD1: +60h Single-Teacher A (SeamlessM4T, Unweighted)"),
+    ("s2_kd2_cascaded_naive", "S2-KD2: +60h Single-Teacher B (Cascaded+Hy-MT3, Unweighted)"),
+    ("s2_kd3_cp_select_unweighted", "S2-KD3: +60h Cross-Paradigm Selection (Unweighted)"),
+    ("s2_kd4_cpqwd", "S2-KD4: +60h CP-QWD Soft-Weighted Distillation"),
+    ("s2_kd5_cpqwd_cafe_cka", "**S2-KD5 (Proposed): +60h CP-QWD + 50Hz CAFE-CKA (enc_high)**"),
+    ("s2_kd5_true_ood_no_fleurs", "**S2-True-OOD: VIVOS + 60h CP-QWD + CAFE-CKA (0% FLEURS)**"),
 ]
 
 PRIMARY_SIGTEST_TARGETS: list[str] = [

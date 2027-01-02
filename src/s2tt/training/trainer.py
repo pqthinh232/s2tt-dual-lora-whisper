@@ -18,6 +18,7 @@ from torch.utils.data import DataLoader
 from transformers import get_cosine_schedule_with_warmup, get_linear_schedule_with_warmup
 from transformers.utils import logging as hf_logging
 
+from s2tt.models.confined_cka import ConfinedEncoderCKADistiller
 from s2tt.models.whisper_multitask import WhisperDualLoraMultiTask
 from s2tt.training.metrics import compute_s2tt_metrics
 
@@ -94,12 +95,14 @@ class DualLoraTrainer:
         output_dir: Path,
         device: torch.device | None = None,
         fleurs_val_loader: DataLoader | None = None,
+        cka_distiller: ConfinedEncoderCKADistiller | None = None,
     ) -> None:
         self.model = model
         self.processor = processor
         self.train_loader = train_loader
         self.val_loader = val_loader
         self.fleurs_val_loader = fleurs_val_loader
+        self.cka_distiller = cka_distiller
         self.cfg = cfg
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -300,6 +303,8 @@ class DualLoraTrainer:
 
         prev_verbosity = hf_logging.get_verbosity()
         hf_logging.set_verbosity_error()
+        if self.cka_distiller is not None:
+            self.cka_distiller.set_active(False)
         try:
             for batch in eval_loader:
                 feats = batch["input_features"].to(
@@ -322,6 +327,8 @@ class DualLoraTrainer:
                 all_vis.extend(batch["vi_norms"])
                 all_seen.extend(batch["is_seen_in_train"])
         finally:
+            if self.cka_distiller is not None:
+                self.cka_distiller.set_active(True)
             hf_logging.set_verbosity(prev_verbosity)
             if self.device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -368,6 +375,8 @@ class DualLoraTrainer:
             running_loss = 0.0
             running_ce = 0.0
             running_ctc = 0.0
+            running_cka_loss = 0.0
+            running_cka_sim = 0.0
             micro_steps = 0
             self.optimizer.zero_grad(set_to_none=True)
 
@@ -381,9 +390,18 @@ class DualLoraTrainer:
                     if "decoder_input_ids" in batch
                     else None
                 )
+                sample_weights = (
+                    batch["sample_weights"].to(self.device)
+                    if "sample_weights" in batch
+                    else None
+                )
                 enc_lens = batch["encoder_input_lengths"].to(self.device)
                 ctc_labels = batch["ctc_labels"].to(self.device) if "ctc_labels" in batch else None
                 ctc_lens = batch["ctc_label_lengths"].to(self.device) if "ctc_label_lengths" in batch else None
+
+                if self.cka_distiller is not None:
+                    self.cka_distiller.set_active(True)
+                    self.cka_distiller.clear_caches()
 
                 with torch.amp.autocast(
                     device_type=self.device.type,
@@ -394,16 +412,36 @@ class DualLoraTrainer:
                         input_features=feats,
                         decoder_input_ids=dec_in,
                         labels=labels,
+                        sample_weights=sample_weights,
                         ctc_labels=ctc_labels,
                         ctc_label_lengths=ctc_lens,
                         encoder_input_lengths=enc_lens,
                     )
-                    loss = out["loss"] / self.grad_accum
+                    step_total_loss = out["loss"]
+
+                cka_loss_val = 0.0
+                cka_sim_val = 0.0
+                if self.cka_distiller is not None and self.cka_distiller.lambda_cka > 0.0:
+                    if "teacher_input_features" not in batch:
+                        raise KeyError(
+                            "CAFE-CKA is enabled (`lambda_cka > 0`), but batch is missing `teacher_input_features`!"
+                        )
+                    cka_out = self.cka_distiller.compute_distillation_loss(
+                        teacher_input_features=batch["teacher_input_features"],
+                        durations_sec=batch["durations_sec"],
+                        teacher_attention_mask=batch.get("teacher_attention_mask"),
+                    )
+                    step_total_loss = step_total_loss + self.cka_distiller.lambda_cka * cka_out["cka_loss"]
+                    cka_loss_val = float(cka_out["cka_loss"].detach().item())
+                    cka_sim_val = float(cka_out["mean_cka"].detach().item())
+
+                loss = step_total_loss / self.grad_accum
 
                 if not torch.isfinite(loss):
                     raise FloatingPointError(
                         f"Non-finite loss detected at epoch={epoch}, step={step_idx}: "
-                        f"total={out['loss'].item()}, ce={out['ce_loss'].item()}, ctc={out['ctc_loss'].item()}"
+                        f"total={float(step_total_loss.detach().item())}, "
+                        f"ce={out['ce_loss'].item()}, ctc={out['ctc_loss'].item()}, cka_loss={cka_loss_val}"
                     )
 
                 if self.use_scaler:
@@ -411,9 +449,11 @@ class DualLoraTrainer:
                 else:
                     loss.backward()
 
-                running_loss += float(out["loss"].item())
+                running_loss += float(step_total_loss.detach().item())
                 running_ce += float(out["ce_loss"].item())
                 running_ctc += float(out["ctc_loss"].item())
+                running_cka_loss += cka_loss_val
+                running_cka_sim += cka_sim_val
                 micro_steps += 1
 
                 is_accum_boundary = ((step_idx + 1) % self.grad_accum == 0) or (
@@ -442,10 +482,15 @@ class DualLoraTrainer:
                             if self.device.type == "cuda"
                             else 0.0
                         )
+                        cka_str = (
+                            f", cka_loss={running_cka_loss / micro_steps:.4f}, cka_sim={running_cka_sim / micro_steps:.4f}"
+                            if self.cka_distiller is not None and self.cka_distiller.lambda_cka > 0.0
+                            else ""
+                        )
                         print(
                             f"[PROGRESS] ep={epoch} step={self.global_step}/{self.total_optimizer_steps} | "
                             f"loss={running_loss / micro_steps:.4f} (ce={running_ce / micro_steps:.4f}, "
-                            f"ctc={running_ctc / micro_steps:.4f}) | lr=[{lr_desc}] | peak_vram={vram_gb:.2f} GiB",
+                            f"ctc={running_ctc / micro_steps:.4f}{cka_str}) | lr=[{lr_desc}] | peak_vram={vram_gb:.2f} GiB",
                             flush=True,
                         )
 
@@ -458,6 +503,8 @@ class DualLoraTrainer:
                 "train_loss": round(running_loss / max(1, micro_steps), 4),
                 "train_ce_loss": round(running_ce / max(1, micro_steps), 4),
                 "train_ctc_loss": round(running_ctc / max(1, micro_steps), 4),
+                "train_cka_loss": round(running_cka_loss / max(1, micro_steps), 4),
+                "train_cka_sim": round(running_cka_sim / max(1, micro_steps), 4),
                 "epoch_time_sec": round(time.time() - t_ep, 1),
             }
 
